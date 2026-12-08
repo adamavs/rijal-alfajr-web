@@ -43,3 +43,27 @@ export interface StudentMonthStats {
 
 export type ActiveTab = 'today' | 'month' | 'heroes' | 'students';
 export type ThemeMode = 'dark' | 'light';
+
+export type UserRole = 'super_admin' | 'supervisor';
+
+export interface MosqueDoc {
+  id: string;
+  name: string;
+  supervisorEmail: string;
+  createdAt: number;
+  lastSyncAt: number;
+}
+
+export interface MosqueAggregate {
+  mosque: MosqueDoc;
+  students: Student[];
+  attendance: AttendanceRecord[];
+}
+
+export interface CachedSession {
+  uid: string;
+  email: string;
+  role: UserRole;
+  mosqueId: string | null;
+  mosqueName: string | null;
+}

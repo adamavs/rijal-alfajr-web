@@ -1,0 +1,467 @@
+import {
+  addDoc,
+  collection,
+  deleteDoc,
+  deleteField,
+  doc,
+  getDocs,
+  onSnapshot,
+  query,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+  DocumentData,
+  QuerySnapshot,
+  Unsubscribe,
+} from 'firebase/firestore';
+import { db } from '../firebase';
+import {
+  AttendanceRecord,
+  AttendanceStatus,
+  AttendanceStatusValue,
+  CachedSession,
+  MosqueDoc,
+  RecordedStatusValue,
+  Student,
+} from '../types';
+import { isValidDateKey } from '../utils/dates';
+import { AppDataState } from '../utils/storage';
+
+const SESSION_STORAGE_KEY = 'rijal_al_fajr_session_v1';
+const MOSQUE_CACHE_PREFIX = 'rijal_al_fajr_mosque_cache_';
+
+// ============================================================================
+// Local Session & Mosque Mirror Cache (Instant Offline Boot)
+// ============================================================================
+
+export function loadCachedSession(): CachedSession | null {
+  try {
+    const raw = localStorage.getItem(SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CachedSession>;
+    if (!parsed || typeof parsed.email !== 'string' || !parsed.role) return null;
+    return {
+      uid: typeof parsed.uid === 'string' ? parsed.uid : '',
+      email: parsed.email.trim().toLowerCase(),
+      role: parsed.role === 'super_admin' ? 'super_admin' : 'supervisor',
+      mosqueId: typeof parsed.mosqueId === 'string' ? parsed.mosqueId : null,
+      mosqueName: typeof parsed.mosqueName === 'string' ? parsed.mosqueName : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveCachedSession(session: CachedSession | null): void {
+  try {
+    if (!session) {
+      localStorage.removeItem(SESSION_STORAGE_KEY);
+    } else {
+      localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
+    }
+  } catch {
+    // ignore quota issues
+  }
+}
+
+export function loadMosqueLocalCache(mosqueId: string): AppDataState {
+  try {
+    const raw = localStorage.getItem(`${MOSQUE_CACHE_PREFIX}${mosqueId}`);
+    if (!raw) return { students: [], attendance: [] };
+    const parsed = JSON.parse(raw) as Partial<AppDataState>;
+    return {
+      students: Array.isArray(parsed.students) ? parsed.students : [],
+      attendance: Array.isArray(parsed.attendance) ? parsed.attendance : [],
+    };
+  } catch {
+    return { students: [], attendance: [] };
+  }
+}
+
+export function saveMosqueLocalCache(mosqueId: string, data: AppDataState): void {
+  try {
+    localStorage.setItem(`${MOSQUE_CACHE_PREFIX}${mosqueId}`, JSON.stringify(data));
+  } catch {
+    // ignore quota issues
+  }
+}
+
+// ============================================================================
+// Firestore Document Parsers
+// ============================================================================
+
+function toEpochMillis(value: unknown, fallback: number): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (value && typeof value === 'object' && 'toMillis' in value) {
+    try {
+      return (value as { toMillis: () => number }).toMillis();
+    } catch {
+      return fallback;
+    }
+  }
+  return fallback;
+}
+
+export function parseMosqueDoc(id: string, data: DocumentData): MosqueDoc {
+  const now = Date.now();
+  return {
+    id,
+    name: typeof data.name === 'string' ? data.name.trim() : 'مسجد بدون اسم',
+    supervisorEmail:
+      typeof data.supervisorEmail === 'string' ? data.supervisorEmail.trim().toLowerCase() : '',
+    createdAt: toEpochMillis(data.createdAt, now),
+    lastSyncAt: toEpochMillis(data.lastSyncAt, toEpochMillis(data.createdAt, now)),
+  };
+}
+
+export function parseStudentsSnapshot(snap: QuerySnapshot<DocumentData>): Student[] {
+  const list: Student[] = [];
+  for (const d of snap.docs) {
+    const raw = d.data();
+    const numericId =
+      typeof raw.id === 'number' && Number.isFinite(raw.id)
+        ? Math.trunc(raw.id)
+        : Number.parseInt(d.id, 10);
+    const name = typeof raw.name === 'string' ? raw.name.trim() : '';
+    if (!Number.isFinite(numericId) || numericId <= 0 || !name) continue;
+    list.push({
+      id: numericId,
+      name,
+      phone: typeof raw.phone === 'string' ? raw.phone.trim() : '',
+      note: typeof raw.note === 'string' ? raw.note.trim() : '',
+      createdAt: toEpochMillis(raw.createdAt, Date.now()),
+    });
+  }
+  list.sort((a, b) => a.id - b.id);
+  return list;
+}
+
+export function parseAttendanceSnapshot(snap: QuerySnapshot<DocumentData>): AttendanceRecord[] {
+  const records: AttendanceRecord[] = [];
+  for (const d of snap.docs) {
+    const dateKey = d.id;
+    if (!isValidDateKey(dateKey)) continue;
+    const raw = d.data();
+
+    // Primary layout: { dateKey, records: { [studentId]: 1|2|3 }, updatedAt }
+    const mapSource: Record<string, unknown> =
+      raw && typeof raw.records === 'object' && raw.records !== null
+        ? (raw.records as Record<string, unknown>)
+        : raw;
+
+    for (const [key, val] of Object.entries(mapSource)) {
+      if (key === 'dateKey' || key === 'updatedAt' || key === 'records') continue;
+      const studentId = Number.parseInt(key, 10);
+      const status = typeof val === 'number' ? Math.trunc(val) : Number(val);
+      if (
+        Number.isFinite(studentId) &&
+        studentId > 0 &&
+        (status === AttendanceStatus.PRESENT ||
+          status === AttendanceStatus.ABSENT ||
+          status === AttendanceStatus.EXCUSED)
+      ) {
+        records.push({
+          studentId,
+          dateKey,
+          status: status as RecordedStatusValue,
+        });
+      }
+    }
+  }
+  return records;
+}
+
+// ============================================================================
+// Mosque Queries & Live Subscriptions (Offline-First with Pending Writes)
+// ============================================================================
+
+export function subscribeMosqueBySupervisorEmail(
+  email: string,
+  onResult: (mosque: MosqueDoc | null, hasPendingWrites: boolean, fromCache: boolean) => void,
+  onError: (err: Error) => void
+): Unsubscribe {
+  const normalized = email.trim().toLowerCase();
+  const q = query(collection(db, 'mosques'), where('supervisorEmail', '==', normalized));
+
+  return onSnapshot(
+    q,
+    { includeMetadataChanges: true },
+    (snap) => {
+      if (snap.empty) {
+        onResult(null, snap.metadata.hasPendingWrites, snap.metadata.fromCache);
+      } else {
+        const first = snap.docs[0];
+        onResult(
+          parseMosqueDoc(first.id, first.data()),
+          snap.metadata.hasPendingWrites,
+          snap.metadata.fromCache
+        );
+      }
+    },
+    (error) => onError(error)
+  );
+}
+
+export function subscribeAllMosques(
+  onResult: (mosques: MosqueDoc[], hasPendingWrites: boolean) => void,
+  onError: (err: Error) => void
+): Unsubscribe {
+  return onSnapshot(
+    collection(db, 'mosques'),
+    { includeMetadataChanges: true },
+    (snap) => {
+      const list = snap.docs
+        .map((d) => parseMosqueDoc(d.id, d.data()))
+        .sort((a, b) => a.createdAt - b.createdAt);
+      onResult(list, snap.metadata.hasPendingWrites);
+    },
+    (error) => onError(error)
+  );
+}
+
+export function subscribeMosqueData(
+  mosqueId: string,
+  onStudents: (students: Student[], hasPendingWrites: boolean) => void,
+  onAttendance: (attendance: AttendanceRecord[], hasPendingWrites: boolean) => void,
+  onError: (err: Error) => void
+): Unsubscribe {
+  const unsubStudents = onSnapshot(
+    collection(db, 'mosques', mosqueId, 'students'),
+    { includeMetadataChanges: true },
+    (snap) => {
+      onStudents(parseStudentsSnapshot(snap), snap.metadata.hasPendingWrites);
+    },
+    (error) => onError(error)
+  );
+
+  const unsubAttendance = onSnapshot(
+    collection(db, 'mosques', mosqueId, 'attendance'),
+    { includeMetadataChanges: true },
+    (snap) => {
+      onAttendance(parseAttendanceSnapshot(snap), snap.metadata.hasPendingWrites);
+    },
+    (error) => onError(error)
+  );
+
+  return () => {
+    unsubStudents();
+    unsubAttendance();
+  };
+}
+
+// ============================================================================
+// Firestore Mutations (Offline-Capable — Non-Blocking Local Persistence)
+// ============================================================================
+
+async function touchMosqueLastSync(mosqueId: string): Promise<void> {
+  const mosqueRef = doc(db, 'mosques', mosqueId);
+  await setDoc(mosqueRef, { lastSyncAt: Date.now() }, { merge: true });
+}
+
+export async function createMosqueDocument(
+  name: string,
+  supervisorEmail: string
+): Promise<MosqueDoc> {
+  const now = Date.now();
+  const normalizedEmail = supervisorEmail.trim().toLowerCase();
+  const trimmedName = name.trim();
+  const docRef = await addDoc(collection(db, 'mosques'), {
+    name: trimmedName,
+    supervisorEmail: normalizedEmail,
+    createdAt: now,
+    lastSyncAt: now,
+  });
+  return {
+    id: docRef.id,
+    name: trimmedName,
+    supervisorEmail: normalizedEmail,
+    createdAt: now,
+    lastSyncAt: now,
+  };
+}
+
+export function upsertStudentInFirestore(mosqueId: string, student: Student): void {
+  const studentRef = doc(db, 'mosques', mosqueId, 'students', String(student.id));
+  setDoc(studentRef, {
+    id: student.id,
+    name: student.name,
+    phone: student.phone,
+    note: student.note,
+    createdAt: student.createdAt,
+  }).catch(() => {});
+  touchMosqueLastSync(mosqueId).catch(() => {});
+}
+
+export function deleteStudentFromFirestore(
+  mosqueId: string,
+  studentId: number,
+  affectedDateKeys: string[]
+): void {
+  const studentRef = doc(db, 'mosques', mosqueId, 'students', String(studentId));
+  deleteDoc(studentRef).catch(() => {});
+
+  const now = Date.now();
+  for (const dateKey of affectedDateKeys) {
+    const attRef = doc(db, 'mosques', mosqueId, 'attendance', dateKey);
+    updateDoc(attRef, {
+      [`records.${studentId}`]: deleteField(),
+      updatedAt: now,
+    }).catch(() => {});
+  }
+
+  touchMosqueLastSync(mosqueId).catch(() => {});
+}
+
+export function setAttendanceStatusInFirestore(
+  mosqueId: string,
+  studentId: number,
+  dateKey: string,
+  status: AttendanceStatusValue
+): void {
+  const attRef = doc(db, 'mosques', mosqueId, 'attendance', dateKey);
+  const now = Date.now();
+
+  if (status === AttendanceStatus.EMPTY) {
+    updateDoc(attRef, {
+      [`records.${studentId}`]: deleteField(),
+      updatedAt: now,
+    }).catch(() => {});
+  } else {
+    setDoc(
+      attRef,
+      {
+        dateKey,
+        records: {
+          [String(studentId)]: status,
+        },
+        updatedAt: now,
+      },
+      { merge: true }
+    ).catch(() => {});
+  }
+
+  touchMosqueLastSync(mosqueId).catch(() => {});
+}
+
+export function markAllPresentInFirestore(
+  mosqueId: string,
+  students: Student[],
+  dateKey: string
+): void {
+  if (students.length === 0) return;
+  const attRef = doc(db, 'mosques', mosqueId, 'attendance', dateKey);
+  const now = Date.now();
+
+  const records: Record<string, RecordedStatusValue> = {};
+  for (const s of students) {
+    records[String(s.id)] = AttendanceStatus.PRESENT;
+  }
+
+  setDoc(
+    attRef,
+    {
+      dateKey,
+      records,
+      updatedAt: now,
+    },
+    { merge: true }
+  ).catch(() => {});
+
+  touchMosqueLastSync(mosqueId).catch(() => {});
+}
+
+/**
+ * Replaces the currently open mosque's students and attendance subcollections
+ * with an imported Android/Web JSON backup payload using chunked write batches.
+ */
+export async function importBackupToMosqueFirestore(
+  mosqueId: string,
+  payload: AppDataState
+): Promise<void> {
+  const now = Date.now();
+  const studentsCol = collection(db, 'mosques', mosqueId, 'students');
+  const attendanceCol = collection(db, 'mosques', mosqueId, 'attendance');
+
+  const [existingStudentsSnap, existingAttendanceSnap] = await Promise.all([
+    getDocs(studentsCol),
+    getDocs(attendanceCol),
+  ]);
+
+  type BatchOp = (batch: ReturnType<typeof writeBatch>) => void;
+  const ops: BatchOp[] = [];
+
+  // Delete obsolete student documents
+  const incomingStudentIds = new Set(payload.students.map((s) => String(s.id)));
+  for (const d of existingStudentsSnap.docs) {
+    if (!incomingStudentIds.has(d.id)) {
+      ops.push((b) => b.delete(d.ref));
+    }
+  }
+
+  // Upsert all imported students preserving exact integer IDs
+  for (const s of payload.students) {
+    const ref = doc(db, 'mosques', mosqueId, 'students', String(s.id));
+    ops.push((b) =>
+      b.set(ref, {
+        id: s.id,
+        name: s.name,
+        phone: s.phone,
+        note: s.note,
+        createdAt: s.createdAt,
+      })
+    );
+  }
+
+  // Group imported attendance by dateKey
+  const byDate = new Map<string, Record<string, RecordedStatusValue>>();
+  for (const rec of payload.attendance) {
+    let map = byDate.get(rec.dateKey);
+    if (!map) {
+      map = {};
+      byDate.set(rec.dateKey, map);
+    }
+    map[String(rec.studentId)] = rec.status;
+  }
+
+  // Delete obsolete attendance date documents
+  for (const d of existingAttendanceSnap.docs) {
+    if (!byDate.has(d.id)) {
+      ops.push((b) => b.delete(d.ref));
+    }
+  }
+
+  // Write each attendance date document cleanly
+  for (const [dateKey, records] of byDate.entries()) {
+    const ref = doc(db, 'mosques', mosqueId, 'attendance', dateKey);
+    ops.push((b) =>
+      b.set(ref, {
+        dateKey,
+        records,
+        updatedAt: now,
+      })
+    );
+  }
+
+  // Update mosque lastSyncAt
+  const mosqueRef = doc(db, 'mosques', mosqueId);
+  ops.push((b) => b.set(mosqueRef, { lastSyncAt: now }, { merge: true }));
+
+  // Commit in chunks of 400 (well under Firestore's 500-op batch limit)
+  const CHUNK_SIZE = 400;
+  for (let i = 0; i < ops.length; i += CHUNK_SIZE) {
+    const batch = writeBatch(db);
+    const slice = ops.slice(i, i + CHUNK_SIZE);
+    for (const applyOp of slice) {
+      applyOp(batch);
+    }
+    // Note: when offline, batch.commit() resolves only after server sync,
+    // while local cache is updated immediately upon calling commit().
+    const commitPromise = batch.commit();
+    if (typeof navigator === 'undefined' || navigator.onLine) {
+      await commitPromise;
+    } else {
+      commitPromise.catch(() => {});
+    }
+  }
+}

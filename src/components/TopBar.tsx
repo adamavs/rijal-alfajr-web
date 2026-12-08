@@ -1,38 +1,50 @@
 import React from 'react';
-import { Moon, SlidersHorizontal, Sun } from 'lucide-react';
+import { LogOut, Moon, SlidersHorizontal, Sun } from 'lucide-react';
 import { ThemeMode } from '../types';
 import { FajrCrescentIcon } from './FajrCrescentIcon';
 
 interface TopBarProps {
   todayDateLabel: string;
+  mosqueName: string | null;
+  isSuperAdminDashboard: boolean;
   presentToday: number;
   totalStudents: number;
   todayPercent: number;
+  isOnline: boolean;
+  hasPendingWrites: boolean;
   theme: ThemeMode;
   onToggleTheme: () => void;
-  onOpenSettings: () => void;
+  onOpenSettings?: () => void;
+  onSignOut: () => void;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
   todayDateLabel,
+  mosqueName,
+  isSuperAdminDashboard,
   presentToday,
   totalStudents,
   todayPercent,
+  isOnline,
+  hasPendingWrites,
   theme,
   onToggleTheme,
   onOpenSettings,
+  onSignOut,
 }) => {
+  const isSyncedOnline = isOnline && !hasPendingWrites;
+
   return (
     <header
       className="sticky top-0 z-30 border-b backdrop-blur-md transition-colors duration-200"
       style={{
         backgroundColor:
-          theme === 'dark' ? 'rgba(13, 27, 49, 0.92)' : 'rgba(255, 255, 255, 0.92)',
+          theme === 'dark' ? 'rgba(13, 27, 49, 0.94)' : 'rgba(255, 255, 255, 0.94)',
         borderColor: 'var(--border-subtle)',
       }}
     >
-      <div className="mx-auto flex h-16 max-w-7xl items-center justify-between gap-3 px-4 sm:px-6">
-        {/* Brand + Full Arabic Date */}
+      <div className="mx-auto flex min-h-16 max-w-7xl flex-wrap items-center justify-between gap-2.5 px-4 py-2 sm:flex-nowrap sm:gap-3 sm:px-6">
+        {/* Brand + Mosque Name + Full Arabic Date */}
         <div className="flex min-w-0 items-center gap-3">
           <div
             className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border shadow-sm"
@@ -44,14 +56,51 @@ export const TopBar: React.FC<TopBarProps> = ({
             <FajrCrescentIcon className="h-6 w-6" />
           </div>
           <div className="min-w-0">
-            <h1
-              className="font-display truncate text-lg font-extrabold leading-tight sm:text-xl"
-              style={{ color: 'var(--text)' }}
-            >
-              رجال الفجر
-            </h1>
+            <div className="flex items-center gap-2">
+              <h1
+                className="font-display truncate text-base font-extrabold leading-tight sm:text-lg"
+                style={{ color: 'var(--text)' }}
+              >
+                رجال الفجر
+              </h1>
+              {mosqueName && (
+                <>
+                  <span
+                    className="text-xs opacity-50"
+                    style={{ color: 'var(--text-muted)' }}
+                    aria-hidden="true"
+                  >
+                    ·
+                  </span>
+                  <span
+                    className="font-display truncate text-xs font-extrabold sm:text-sm"
+                    style={{ color: 'var(--gold)' }}
+                    title={mosqueName}
+                  >
+                    {mosqueName}
+                  </span>
+                </>
+              )}
+              {!mosqueName && isSuperAdminDashboard && (
+                <>
+                  <span
+                    className="text-xs opacity-50"
+                    style={{ color: 'var(--text-muted)' }}
+                    aria-hidden="true"
+                  >
+                    ·
+                  </span>
+                  <span
+                    className="font-display truncate text-xs font-extrabold sm:text-sm"
+                    style={{ color: 'var(--gold)' }}
+                  >
+                    المشرف العام
+                  </span>
+                </>
+              )}
+            </div>
             <p
-              className="truncate text-xs leading-tight sm:text-sm"
+              className="truncate text-[11px] leading-tight sm:text-xs"
               style={{ color: 'var(--text-muted)' }}
             >
               {todayDateLabel}
@@ -59,35 +108,67 @@ export const TopBar: React.FC<TopBarProps> = ({
           </div>
         </div>
 
-        {/* Instant Summary + Actions */}
-        <div className="flex shrink-0 items-center gap-2 sm:gap-3">
-          {/* Live Today Summary */}
+        {/* Sync Status Badge + Live Summary + Actions */}
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2.5">
+          {/* Sync Status Badge */}
           <div
-            className="flex items-center gap-2 rounded-xl border px-3 py-1.5"
-            style={{
-              backgroundColor: 'var(--card-elevated)',
-              borderColor: 'var(--border-subtle)',
-            }}
+            role="status"
+            aria-live="polite"
+            className="flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-bold sm:text-xs whitespace-nowrap"
+            style={
+              isSyncedOnline
+                ? {
+                    backgroundColor: 'var(--present-bg)',
+                    borderColor: 'var(--present)',
+                    color: 'var(--present)',
+                  }
+                : {
+                    backgroundColor: 'var(--excused-bg)',
+                    borderColor: 'var(--excused)',
+                    color: 'var(--excused)',
+                  }
+            }
           >
             <span
-              className="font-display hidden text-xs font-semibold sm:inline"
-              style={{ color: 'var(--text-muted)' }}
-            >
-              حاضر اليوم:
-            </span>
-            <span
-              className="font-display tabular-nums text-xs font-bold sm:text-sm whitespace-nowrap"
-              style={{ color: 'var(--present)' }}
-            >
-              {presentToday} / {totalStudents}
-            </span>
-            <span
-              className="font-display tabular-nums text-xs font-bold whitespace-nowrap"
-              style={{ color: 'var(--gold)' }}
-            >
-              ({todayPercent}%)
+              className="h-2 w-2 shrink-0 rounded-full"
+              style={{
+                backgroundColor: isSyncedOnline ? 'var(--present)' : 'var(--excused)',
+              }}
+            />
+            <span className="font-display">
+              {isSyncedOnline ? 'متصل - تمت المزامنة' : 'بدون إنترنت - محفوظ محلياً'}
             </span>
           </div>
+
+          {/* Live Today Summary (only when inside a mosque) */}
+          {!isSuperAdminDashboard && (
+            <div
+              className="hidden items-center gap-1.5 rounded-xl border px-2.5 py-1.5 md:flex"
+              style={{
+                backgroundColor: 'var(--card-elevated)',
+                borderColor: 'var(--border-subtle)',
+              }}
+            >
+              <span
+                className="font-display text-xs font-semibold"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                حاضر اليوم:
+              </span>
+              <span
+                className="font-display tabular-nums text-xs font-bold whitespace-nowrap"
+                style={{ color: 'var(--present)' }}
+              >
+                {presentToday} / {totalStudents}
+              </span>
+              <span
+                className="font-display tabular-nums text-xs font-bold whitespace-nowrap"
+                style={{ color: 'var(--gold)' }}
+              >
+                ({todayPercent}%)
+              </span>
+            </div>
+          )}
 
           {/* Theme Toggle */}
           <button
@@ -95,32 +176,53 @@ export const TopBar: React.FC<TopBarProps> = ({
             onClick={onToggleTheme}
             title={theme === 'dark' ? 'التبديل إلى الوضع النهاري' : 'التبديل إلى الوضع الليلي'}
             aria-label={theme === 'dark' ? 'التبديل إلى الوضع النهاري' : 'التبديل إلى الوضع الليلي'}
-            className="flex h-11 w-11 items-center justify-center rounded-xl border transition-transform active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2"
+            className="flex h-10 w-10 items-center justify-center rounded-xl border transition-transform active:scale-95"
             style={{
               backgroundColor: 'var(--card-elevated)',
               borderColor: 'var(--border-subtle)',
               color: theme === 'dark' ? '#F5C249' : '#102A52',
             }}
           >
-            {theme === 'dark' ? <Sun className="h-5 w-5" /> : <Moon className="h-5 w-5" />}
+            {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
           </button>
 
-          {/* Settings, Reports & Backup Trigger */}
+          {/* Settings, Reports & Backup Trigger (inside a mosque) */}
+          {onOpenSettings && !isSuperAdminDashboard && (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              title="الإعدادات والتقارير والنسخ الاحتياطي"
+              aria-label="الإعدادات والتقارير والنسخ الاحتياطي"
+              className="flex h-10 items-center gap-1.5 rounded-xl border px-2.5 transition-transform active:scale-95 sm:px-3"
+              style={{
+                backgroundColor: 'var(--gold-container)',
+                borderColor: 'var(--border)',
+                color: 'var(--on-gold-container)',
+              }}
+            >
+              <SlidersHorizontal className="h-4 w-4 shrink-0" />
+              <span className="font-display hidden text-xs font-bold whitespace-nowrap lg:inline">
+                التقارير والبيانات
+              </span>
+            </button>
+          )}
+
+          {/* Sign Out Button */}
           <button
             type="button"
-            onClick={onOpenSettings}
-            title="الإعدادات والتقارير والنسخ الاحتياطي"
-            aria-label="الإعدادات والتقارير والنسخ الاحتياطي"
-            className="flex h-11 items-center gap-2 rounded-xl border px-3 transition-transform active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2"
+            onClick={onSignOut}
+            title="تسجيل الخروج"
+            aria-label="تسجيل الخروج"
+            className="flex h-10 items-center gap-1.5 rounded-xl border px-2.5 transition-transform active:scale-95 sm:px-3"
             style={{
-              backgroundColor: 'var(--gold-container)',
-              borderColor: 'var(--border)',
-              color: 'var(--on-gold-container)',
+              backgroundColor: 'var(--absent-bg)',
+              borderColor: 'transparent',
+              color: 'var(--absent)',
             }}
           >
-            <SlidersHorizontal className="h-4 w-4 shrink-0" />
-            <span className="font-display hidden text-xs font-bold whitespace-nowrap md:inline">
-              التقارير والبيانات
+            <LogOut className="h-4 w-4 shrink-0" />
+            <span className="font-display hidden text-xs font-bold whitespace-nowrap xl:inline">
+              خروج
             </span>
           </button>
         </div>

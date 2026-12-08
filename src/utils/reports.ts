@@ -20,7 +20,8 @@ import { triggerFileDownload } from './storage';
 export function buildWhatsAppDailyReport(
   students: Student[],
   attendance: AttendanceRecord[],
-  targetDate: Date = getTodayDate()
+  targetDate: Date = getTodayDate(),
+  mosqueName?: string | null
 ): string {
   const dateKey = toDateKey(targetDate);
   const index = buildAttendanceIndex(attendance);
@@ -47,9 +48,12 @@ export function buildWhatsAppDailyReport(
   const total = students.length;
   const percentage = total > 0 ? Math.floor((presentList.length * 100) / total) : 0;
   const fullDate = formatArabicFullDate(targetDate);
+  const titleScope = mosqueName?.trim()
+    ? `رجال الفجر — ${mosqueName.trim()}`
+    : 'رجال الفجر';
 
   const lines: string[] = [
-    '🌙 *تقرير حضور صلاة الفجر — رجال الفجر*',
+    `🌙 *تقرير حضور صلاة الفجر — ${titleScope}*`,
     `📅 ${fullDate}`,
     '━━━━━━━━━━━━━━━━━━━━',
     `📊 *الملخص:* حاضر ${presentList.length} من ${total} (${percentage}%)`,
@@ -156,13 +160,17 @@ export function exportMonthlyCsv(
   students: Student[],
   attendance: AttendanceRecord[],
   year: number,
-  monthIndex: number
+  monthIndex: number,
+  mosqueName?: string | null
 ): string {
   const today = getTodayDate();
   const todayKey = toDateKey(today);
   const days = getMonthDays(year, monthIndex, todayKey);
   const index = buildAttendanceIndex(attendance);
   const monthNumber = monthIndex + 1;
+  const titleScope = mosqueName?.trim()
+    ? `رجال الفجر — ${mosqueName.trim()}`
+    : 'رجال الفجر';
 
   const header = [
     '#',
@@ -179,7 +187,7 @@ export function exportMonthlyCsv(
   ];
 
   const rows: string[][] = [
-    [`تقرير حضور وغياب صلاة الفجر — رجال الفجر (${formatArabicMonthYear(year, monthIndex)})`],
+    [`تقرير حضور وغياب صلاة الفجر — ${titleScope} (${formatArabicMonthYear(year, monthIndex)})`],
     header,
   ];
 

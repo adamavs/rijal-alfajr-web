@@ -1,8 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged, signOut } from 'firebase/auth';
+import { ArrowRight, Building2, LogOut } from 'lucide-react';
+import { auth, SUPER_ADMIN_EMAIL } from './firebase';
 import {
   ActiveTab,
+  AttendanceRecord,
   AttendanceStatus,
   AttendanceStatusValue,
+  CachedSession,
+  MosqueAggregate,
+  MosqueDoc,
   Student,
   ThemeMode,
 } from './types';
@@ -16,9 +23,7 @@ import { buildAttendanceIndex, getStatusFromIndex } from './utils/stats';
 import {
   AppDataState,
   exportBackupJsonFile,
-  loadAppData,
   loadThemeMode,
-  saveAppData,
   saveThemeMode,
   validateAndParseBackup,
 } from './utils/storage';
@@ -28,7 +33,22 @@ import {
   exportMonthlyCsv,
   shareOrCopyReport,
 } from './utils/reports';
-import { exportMonthlyExcel } from './utils/excelExport';
+import { exportAllMosquesExcel, exportMonthlyExcel } from './utils/excelExport';
+import {
+  deleteStudentFromFirestore,
+  importBackupToMosqueFirestore,
+  loadCachedSession,
+  loadMosqueLocalCache,
+  markAllPresentInFirestore,
+  saveCachedSession,
+  saveMosqueLocalCache,
+  setAttendanceStatusInFirestore,
+  subscribeAllMosques,
+  subscribeMosqueBySupervisorEmail,
+  subscribeMosqueData,
+  upsertStudentInFirestore,
+} from './services/firestoreService';
+import { useOnlineStatus } from './hooks/usePWAInstall';
 import { TopBar } from './components/TopBar';
 import { NavigationBar } from './components/NavigationBar';
 import { TodayView } from './components/TodayView';
@@ -39,28 +59,84 @@ import { StudentModal } from './components/StudentModal';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { SettingsDrawer } from './components/SettingsDrawer';
 import { Toast, ToastMessage } from './components/Toast';
+import { LoginView } from './components/LoginView';
+import { SuperAdminDashboard } from './components/SuperAdminDashboard';
+import { AddMosqueModal } from './components/AddMosqueModal';
+
+function getInitialMosqueFromSession(session: CachedSession | null): MosqueDoc | null {
+  if (!session?.mosqueId) return null;
+  return {
+    id: session.mosqueId,
+    name: session.mosqueName ?? 'المسجد',
+    supervisorEmail: session.email,
+    createdAt: 0,
+    lastSyncAt: 0,
+  };
+}
 
 export default function App() {
-  const [data, setData] = useState<AppDataState>(() => loadAppData());
+  // Hydrate immediately from localStorage so app opens offline with zero loading blocker
+  const initialSession = useMemo(() => loadCachedSession(), []);
+  const [session, setSession] = useState<CachedSession | null>(initialSession);
+  const [authResolved, setAuthResolved] = useState<boolean>(() => Boolean(initialSession));
+  const [unassignedSupervisorEmail, setUnassignedSupervisorEmail] = useState<string | null>(null);
+
+  // Active mosque (for supervisors: their mosque; for super admin: selected mosque or null for dashboard)
+  const [activeMosque, setActiveMosque] = useState<MosqueDoc | null>(() =>
+    getInitialMosqueFromSession(initialSession)
+  );
+  const activeMosqueRef = useRef<MosqueDoc | null>(activeMosque);
+  useEffect(() => {
+    activeMosqueRef.current = activeMosque;
+  }, [activeMosque]);
+
+  // Active mosque attendance & students state (hydrated immediately from per-mosque cache)
+  const [data, setData] = useState<AppDataState>(() =>
+    initialSession?.mosqueId
+      ? loadMosqueLocalCache(initialSession.mosqueId)
+      : { students: [], attendance: [] }
+  );
+
+  // Super Admin aggregated data across all mosques
+  const [allMosques, setAllMosques] = useState<MosqueDoc[]>([]);
+  const [mosqueDataMap, setMosqueDataMap] = useState<Record<string, AppDataState>>({});
+  const [isAddMosqueOpen, setIsAddMosqueOpen] = useState(false);
+  const [isExportingAllExcel, setIsExportingAllExcel] = useState(false);
+
+  // Connectivity & Firestore pending writes telemetry
+  const isOnline = useOnlineStatus();
+  const [pendingSources, setPendingSources] = useState<Record<string, boolean>>({});
+  const hasPendingWrites = useMemo(
+    () => Object.values(pendingSources).some(Boolean),
+    [pendingSources]
+  );
+
+  const setPendingFlag = useCallback((key: string, pending: boolean) => {
+    setPendingSources((prev) => {
+      if (Boolean(prev[key]) === pending) return prev;
+      return { ...prev, [key]: pending };
+    });
+  }, []);
+
+  // Theme & Navigation state
   const [theme, setTheme] = useState<ThemeMode>(() => loadThemeMode());
   const [activeTab, setActiveTab] = useState<ActiveTab>('today');
 
-  // Keep reference to today's date (refreshes automatically if date rolls over while open)
+  // Date & Selected Month
   const [todayDate, setTodayDate] = useState<Date>(() => getTodayDate());
   const todayKey = useMemo(() => toDateKey(todayDate), [todayDate]);
   const todayDateLabel = useMemo(() => formatArabicFullDate(todayDate), [todayDate]);
 
-  // Selected Gregorian month for Monthly Table, Leaderboard, and Exports
   const [selectedYear, setSelectedYear] = useState<number>(() => todayDate.getFullYear());
   const [selectedMonth, setSelectedMonth] = useState<number>(() => todayDate.getMonth());
 
-  // Modals & Drawer state
+  // Modals & Drawer
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isStudentModalOpen, setIsStudentModalOpen] = useState(false);
   const [editingStudent, setEditingStudent] = useState<Student | null>(null);
   const [deletingStudent, setDeletingStudent] = useState<Student | null>(null);
 
-  // Toast feedback
+  // Toast
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -75,12 +151,7 @@ export default function App() {
     }, 3400);
   }, []);
 
-  // Persist app data on every change
-  useEffect(() => {
-    saveAppData(data);
-  }, [data]);
-
-  // Apply and persist theme class + theme-color meta tag
+  // Apply & persist theme
   useEffect(() => {
     const root = document.documentElement;
     if (theme === 'dark') {
@@ -95,7 +166,7 @@ export default function App() {
     saveThemeMode(theme);
   }, [theme]);
 
-  // Periodically check for midnight date change if app stays open overnight
+  // Midnight rollover check
   useEffect(() => {
     const timer = window.setInterval(() => {
       const fresh = getTodayDate();
@@ -106,13 +177,262 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [todayKey]);
 
-  // Attendance lookup index
+  // =========================================================================
+  // Firebase Authentication Listener (with Offline Cached Session Continuity)
+  // =========================================================================
+  useEffect(() => {
+    let unsubSupervisorMosque: (() => void) | null = null;
+
+    const unsubAuth = onAuthStateChanged(auth, (firebaseUser) => {
+      if (unsubSupervisorMosque) {
+        unsubSupervisorMosque();
+        unsubSupervisorMosque = null;
+      }
+
+      if (!firebaseUser) {
+        setSession(null);
+        setActiveMosque(null);
+        setData({ students: [], attendance: [] });
+        setAllMosques([]);
+        setMosqueDataMap({});
+        setUnassignedSupervisorEmail(null);
+        setPendingSources({});
+        saveCachedSession(null);
+        setAuthResolved(true);
+        return;
+      }
+
+      const email = (firebaseUser.email ?? '').trim().toLowerCase();
+      const isSuperAdmin = email === SUPER_ADMIN_EMAIL;
+      setUnassignedSupervisorEmail(null);
+
+      if (isSuperAdmin) {
+        const currentMosque = activeMosqueRef.current;
+        const nextSession: CachedSession = {
+          uid: firebaseUser.uid,
+          email,
+          role: 'super_admin',
+          mosqueId: currentMosque?.id ?? null,
+          mosqueName: currentMosque?.name ?? null,
+        };
+        setSession(nextSession);
+        saveCachedSession(nextSession);
+        setAuthResolved(true);
+        return;
+      }
+
+      // Supervisor account: look up their assigned mosque in Firestore
+      const existingCached = loadCachedSession();
+      const matchingCachedMosque =
+        existingCached &&
+        existingCached.email === email &&
+        existingCached.role === 'supervisor' &&
+        existingCached.mosqueId
+          ? existingCached
+          : null;
+
+      if (matchingCachedMosque) {
+        setSession(matchingCachedMosque);
+        setAuthResolved(true);
+      } else {
+        setSession({
+          uid: firebaseUser.uid,
+          email,
+          role: 'supervisor',
+          mosqueId: null,
+          mosqueName: null,
+        });
+      }
+
+      unsubSupervisorMosque = subscribeMosqueBySupervisorEmail(
+        email,
+        (mosque, pending, fromCache) => {
+          setPendingFlag('supervisor_mosque', pending);
+          if (mosque) {
+            setUnassignedSupervisorEmail(null);
+            setActiveMosque(mosque);
+            const nextSession: CachedSession = {
+              uid: firebaseUser.uid,
+              email,
+              role: 'supervisor',
+              mosqueId: mosque.id,
+              mosqueName: mosque.name,
+            };
+            setSession(nextSession);
+            saveCachedSession(nextSession);
+            setAuthResolved(true);
+          } else if (!fromCache) {
+            // Server explicitly confirmed no mosque matches this supervisor email
+            setActiveMosque(null);
+            setUnassignedSupervisorEmail(email);
+            setAuthResolved(true);
+          } else if (!matchingCachedMosque) {
+            setAuthResolved(true);
+          }
+        },
+        () => {
+          setAuthResolved(true);
+        }
+      );
+    });
+
+    return () => {
+      if (unsubSupervisorMosque) unsubSupervisorMosque();
+      unsubAuth();
+    };
+  }, [setPendingFlag]);
+
+  // =========================================================================
+  // Active Mosque Live Data Subscription (Offline-First)
+  // =========================================================================
+  useEffect(() => {
+    const mosqueId = activeMosque?.id;
+    if (!mosqueId) {
+      setPendingFlag('active_students', false);
+      setPendingFlag('active_attendance', false);
+      return;
+    }
+
+    // Hydrate immediately from local mirror before Firestore snapshot arrives
+    setData(loadMosqueLocalCache(mosqueId));
+
+    let latestStudents: Student[] | null = null;
+    let latestAttendance: AttendanceRecord[] | null = null;
+
+    const unsub = subscribeMosqueData(
+      mosqueId,
+      (students, pending) => {
+        latestStudents = students;
+        setPendingFlag('active_students', pending);
+        setData((prev) => {
+          const next = { students, attendance: latestAttendance ?? prev.attendance };
+          saveMosqueLocalCache(mosqueId, next);
+          return next;
+        });
+      },
+      (attendance, pending) => {
+        latestAttendance = attendance;
+        setPendingFlag('active_attendance', pending);
+        setData((prev) => {
+          const next = { students: latestStudents ?? prev.students, attendance };
+          saveMosqueLocalCache(mosqueId, next);
+          return next;
+        });
+      },
+      () => {
+        // Keep local cache intact if Firestore reports transient error
+      }
+    );
+
+    return () => {
+      unsub();
+    };
+  }, [activeMosque?.id, setPendingFlag]);
+
+  // =========================================================================
+  // Super Admin: Subscribe to All Mosques + Subcollections for Dashboard
+  // =========================================================================
+  const isSuperAdmin = session?.role === 'super_admin';
+
+  useEffect(() => {
+    if (!isSuperAdmin) return;
+
+    const unsubMosques = subscribeAllMosques(
+      (mosques, pending) => {
+        setAllMosques(mosques);
+        setPendingFlag('all_mosques', pending);
+      },
+      () => {}
+    );
+
+    return () => {
+      unsubMosques();
+      setPendingFlag('all_mosques', false);
+    };
+  }, [isSuperAdmin, setPendingFlag]);
+
+  // Subscribe to each mosque's students & attendance when Super Admin is on dashboard
+  const mosqueUnsubsRef = useRef<Map<string, () => void>>(new Map());
+
+  useEffect(() => {
+    if (!isSuperAdmin) {
+      for (const unsub of mosqueUnsubsRef.current.values()) unsub();
+      mosqueUnsubsRef.current.clear();
+      return;
+    }
+
+    const activeIds = new Set(allMosques.map((m) => m.id));
+
+    // Clean up removed mosques
+    for (const [id, unsub] of mosqueUnsubsRef.current.entries()) {
+      if (!activeIds.has(id)) {
+        unsub();
+        mosqueUnsubsRef.current.delete(id);
+      }
+    }
+
+    // Attach listeners for newly discovered mosques
+    for (const mosque of allMosques) {
+      if (mosqueUnsubsRef.current.has(mosque.id)) continue;
+
+      // Seed map with local cache immediately
+      const cached = loadMosqueLocalCache(mosque.id);
+      setMosqueDataMap((prev) => (prev[mosque.id] ? prev : { ...prev, [mosque.id]: cached }));
+
+      const unsub = subscribeMosqueData(
+        mosque.id,
+        (students, pending) => {
+          setPendingFlag(`m_stu_${mosque.id}`, pending);
+          setMosqueDataMap((prev) => {
+            const current = prev[mosque.id] ?? { students: [], attendance: [] };
+            const updated = { ...current, students };
+            saveMosqueLocalCache(mosque.id, updated);
+            return { ...prev, [mosque.id]: updated };
+          });
+        },
+        (attendance, pending) => {
+          setPendingFlag(`m_att_${mosque.id}`, pending);
+          setMosqueDataMap((prev) => {
+            const current = prev[mosque.id] ?? { students: [], attendance: [] };
+            const updated = { ...current, attendance };
+            saveMosqueLocalCache(mosque.id, updated);
+            return { ...prev, [mosque.id]: updated };
+          });
+        },
+        () => {}
+      );
+
+      mosqueUnsubsRef.current.set(mosque.id, unsub);
+    }
+  }, [isSuperAdmin, allMosques, setPendingFlag]);
+
+  // Cleanup all sub-listeners on unmount
+  useEffect(() => {
+    return () => {
+      for (const unsub of mosqueUnsubsRef.current.values()) unsub();
+      mosqueUnsubsRef.current.clear();
+    };
+  }, []);
+
+  const mosqueAggregates = useMemo<MosqueAggregate[]>(() => {
+    return allMosques.map((mosque) => {
+      const mData = mosqueDataMap[mosque.id] ?? { students: [], attendance: [] };
+      return {
+        mosque,
+        students: mData.students,
+        attendance: mData.attendance,
+      };
+    });
+  }, [allMosques, mosqueDataMap]);
+
+  // =========================================================================
+  // Derived Active Mosque Metrics
+  // =========================================================================
   const attendanceIndex = useMemo(
     () => buildAttendanceIndex(data.attendance),
     [data.attendance]
   );
 
-  // Today's summary for Top Bar
   const todayStats = useMemo(() => {
     let present = 0;
     for (const s of data.students) {
@@ -131,28 +451,80 @@ export default function App() {
   );
 
   // =========================================================================
-  // Attendance Actions
+  // Super Admin Navigation Between Dashboard and Mosque
+  // =========================================================================
+  const handleSelectMosque = useCallback(
+    (mosque: MosqueDoc) => {
+      setActiveMosque(mosque);
+      setActiveTab('today');
+      if (session) {
+        const updatedSession: CachedSession = {
+          ...session,
+          mosqueId: mosque.id,
+          mosqueName: mosque.name,
+        };
+        setSession(updatedSession);
+        saveCachedSession(updatedSession);
+      }
+    },
+    [session]
+  );
+
+  const handleBackToAdminDashboard = useCallback(() => {
+    setActiveMosque(null);
+    if (session) {
+      const updatedSession: CachedSession = {
+        ...session,
+        mosqueId: null,
+        mosqueName: null,
+      };
+      setSession(updatedSession);
+      saveCachedSession(updatedSession);
+    }
+  }, [session]);
+
+  const handleSignOut = useCallback(async () => {
+    try {
+      saveCachedSession(null);
+      await signOut(auth);
+      setSession(null);
+      setActiveMosque(null);
+      setData({ students: [], attendance: [] });
+      setUnassignedSupervisorEmail(null);
+    } catch {
+      showToast('حدث خطأ أثناء تسجيل الخروج.', 'error');
+    }
+  }, [showToast]);
+
+  // =========================================================================
+  // Attendance Actions (Optimistic Local + Offline-First Firestore)
   // =========================================================================
   const handleSetStatus = useCallback(
     (studentId: number, dateKey: string, status: AttendanceStatusValue) => {
+      const mosqueId = activeMosqueRef.current?.id;
+      if (!mosqueId) return;
+
       setData((prev) => {
         const filtered = prev.attendance.filter(
           (r) => !(r.studentId === studentId && r.dateKey === dateKey)
         );
-        if (status === AttendanceStatus.EMPTY) {
-          return { ...prev, attendance: filtered };
-        }
-        return {
-          ...prev,
-          attendance: [...filtered, { studentId, dateKey, status }],
-        };
+        const next: AppDataState =
+          status === AttendanceStatus.EMPTY
+            ? { ...prev, attendance: filtered }
+            : { ...prev, attendance: [...filtered, { studentId, dateKey, status }] };
+        saveMosqueLocalCache(mosqueId, next);
+        return next;
       });
+
+      setAttendanceStatusInFirestore(mosqueId, studentId, dateKey, status);
     },
     []
   );
 
   const handleMarkAllPresent = useCallback(() => {
-    if (data.students.length === 0) return;
+    const mosqueId = activeMosqueRef.current?.id;
+    if (!mosqueId || data.students.length === 0) return;
+
     setData((prev) => {
       const remaining = prev.attendance.filter((r) => r.dateKey !== todayKey);
       const todayRecords = prev.students.map((s) => ({
@@ -160,13 +532,17 @@ export default function App() {
         dateKey: todayKey,
         status: AttendanceStatus.PRESENT,
       }));
-      return {
+      const next: AppDataState = {
         ...prev,
         attendance: [...remaining, ...todayRecords],
       };
+      saveMosqueLocalCache(mosqueId, next);
+      return next;
     });
+
+    markAllPresentInFirestore(mosqueId, data.students, todayKey);
     showToast(`تم تسجيل حضور جميع الطلاب (${data.students.length}) لليوم.`, 'success');
-  }, [data.students.length, todayKey, showToast]);
+  }, [data.students, todayKey, showToast]);
 
   // =========================================================================
   // Student CRUD Actions
@@ -183,50 +559,77 @@ export default function App() {
 
   const handleSaveStudent = useCallback(
     (payload: { name: string; phone: string; note: string }) => {
+      const mosqueId = activeMosqueRef.current?.id;
+      if (!mosqueId) return;
+
       if (editingStudent) {
-        setData((prev) => ({
-          ...prev,
-          students: prev.students.map((s) =>
-            s.id === editingStudent.id
-              ? { ...s, name: payload.name, phone: payload.phone, note: payload.note }
-              : s
-          ),
-        }));
+        const updatedStudent: Student = {
+          ...editingStudent,
+          name: payload.name,
+          phone: payload.phone,
+          note: payload.note,
+        };
+        setData((prev) => {
+          const next: AppDataState = {
+            ...prev,
+            students: prev.students.map((s) =>
+              s.id === editingStudent.id ? updatedStudent : s
+            ),
+          };
+          saveMosqueLocalCache(mosqueId, next);
+          return next;
+        });
+        upsertStudentInFirestore(mosqueId, updatedStudent);
         showToast(`تم تحديث بيانات الطالب «${payload.name}».`, 'success');
       } else {
+        const maxId = data.students.reduce((m, s) => (s.id > m ? s.id : m), 0);
+        const newStudent: Student = {
+          id: maxId + 1,
+          name: payload.name,
+          phone: payload.phone,
+          note: payload.note,
+          createdAt: Date.now(),
+        };
         setData((prev) => {
-          const maxId = prev.students.reduce((m, s) => (s.id > m ? s.id : m), 0);
-          const newStudent: Student = {
-            id: maxId + 1,
-            name: payload.name,
-            phone: payload.phone,
-            note: payload.note,
-            createdAt: Date.now(),
-          };
-          return {
+          const next: AppDataState = {
             ...prev,
             students: [...prev.students, newStudent],
           };
+          saveMosqueLocalCache(mosqueId, next);
+          return next;
         });
+        upsertStudentInFirestore(mosqueId, newStudent);
         showToast(`تمت إضافة الطالب «${payload.name}».`, 'success');
       }
       setIsStudentModalOpen(false);
       setEditingStudent(null);
     },
-    [editingStudent, showToast]
+    [editingStudent, data.students, showToast]
   );
 
   const handleConfirmDeleteStudent = useCallback(() => {
-    if (!deletingStudent) return;
+    const mosqueId = activeMosqueRef.current?.id;
+    if (!deletingStudent || !mosqueId) return;
+
     const removedName = deletingStudent.name;
     const removedId = deletingStudent.id;
-    setData((prev) => ({
-      students: prev.students.filter((s) => s.id !== removedId),
-      attendance: prev.attendance.filter((r) => r.studentId !== removedId),
-    }));
+    const affectedDates = Array.from(
+      new Set(data.attendance.filter((r) => r.studentId === removedId).map((r) => r.dateKey))
+    );
+
+    setData((prev) => {
+      const next: AppDataState = {
+        students: prev.students.filter((s) => s.id !== removedId),
+        attendance: prev.attendance.filter((r) => r.studentId !== removedId),
+      };
+      saveMosqueLocalCache(mosqueId, next);
+      return next;
+    });
+
+    deleteStudentFromFirestore(mosqueId, removedId, affectedDates);
     setDeletingStudent(null);
     showToast(`تم حذف الطالب «${removedName}» وجميع سجلات حضوره.`, 'info');
-  }, [deletingStudent, showToast]);
+  }, [deletingStudent, data.attendance, showToast]);
 
   // =========================================================================
   // Month Navigation
@@ -259,27 +662,37 @@ export default function App() {
   }, []);
 
   // =========================================================================
-  // Reports, Exports & Backup/Restore
+  // Reports, Exports & Mosque JSON Backup/Restore
   // =========================================================================
   const handleCopyWhatsApp = useCallback(async () => {
-    const text = buildWhatsAppDailyReport(data.students, data.attendance, todayDate);
+    const text = buildWhatsAppDailyReport(
+      data.students,
+      data.attendance,
+      todayDate,
+      activeMosque?.name
+    );
     const copied = await copyTextToClipboard(text);
     if (copied) {
       showToast('تم نسخ تقرير اليوم للواتساب بنجاح.', 'success');
     } else {
       showToast('تعذّر النسخ التلقائي، يرجى المحاولة مرة أخرى.', 'error');
     }
-  }, [data.students, data.attendance, todayDate, showToast]);
+  }, [data.students, data.attendance, todayDate, activeMosque?.name, showToast]);
 
   const handleShareReport = useCallback(async () => {
-    const text = buildWhatsAppDailyReport(data.students, data.attendance, todayDate);
+    const text = buildWhatsAppDailyReport(
+      data.students,
+      data.attendance,
+      todayDate,
+      activeMosque?.name
+    );
     const outcome = await shareOrCopyReport(text);
     if (outcome === 'copied') {
       showToast('تم نسخ التقرير إلى الحافظة للمشاركة.', 'success');
     } else if (outcome === 'failed') {
       showToast('تعذّرت مشاركة التقرير.', 'error');
     }
-  }, [data.students, data.attendance, todayDate, showToast]);
+  }, [data.students, data.attendance, todayDate, activeMosque?.name, showToast]);
 
   const handleExportExcel = useCallback(async () => {
     try {
@@ -287,13 +700,30 @@ export default function App() {
         data.students,
         data.attendance,
         selectedYear,
-        selectedMonth
+        selectedMonth,
+        activeMosque?.name
       );
       showToast(`تم تصدير ملف الإكسل (${filename}) بنجاح.`, 'success');
     } catch {
       showToast('حدث خطأ أثناء إنشاء ملف الإكسل.', 'error');
     }
-  }, [data.students, data.attendance, selectedYear, selectedMonth, showToast]);
+  }, [data.students, data.attendance, selectedYear, selectedMonth, activeMosque?.name, showToast]);
+
+  const handleExportAllMosquesExcel = useCallback(async () => {
+    setIsExportingAllExcel(true);
+    try {
+      const filename = await exportAllMosquesExcel(
+        mosqueAggregates,
+        selectedYear,
+        selectedMonth
+      );
+      showToast(`تم تصدير التقرير المجمّع (${filename}) بنجاح.`, 'success');
+    } catch {
+      showToast('حدث خطأ أثناء إنشاء التقرير المجمّع.', 'error');
+    } finally {
+      setIsExportingAllExcel(false);
+    }
+  }, [mosqueAggregates, selectedYear, selectedMonth, showToast]);
 
   const handleExportCsv = useCallback(() => {
     try {
@@ -301,13 +731,14 @@ export default function App() {
         data.students,
         data.attendance,
         selectedYear,
-        selectedMonth
+        selectedMonth,
+        activeMosque?.name
       );
       showToast(`تم تصدير جدول الشهر (${filename}) بنجاح.`, 'success');
     } catch {
       showToast('حدث خطأ أثناء تصدير ملف CSV.', 'error');
     }
-  }, [data.students, data.attendance, selectedYear, selectedMonth, showToast]);
+  }, [data.students, data.attendance, selectedYear, selectedMonth, activeMosque?.name, showToast]);
 
   const handleExportBackup = useCallback(() => {
     try {
@@ -320,6 +751,12 @@ export default function App() {
 
   const handleRestoreBackupFile = useCallback(
     async (file: File) => {
+      const mosqueId = activeMosqueRef.current?.id;
+      if (!mosqueId) {
+        showToast('يرجى فتح المسجد أولاً قبل استعادة النسخة الاحتياطية.', 'error');
+        return;
+      }
+
       try {
         const text = await file.text();
         const parsed = JSON.parse(text);
@@ -328,39 +765,212 @@ export default function App() {
           showToast(result.error ?? 'ملف النسخة الاحتياطية غير صالح.', 'error');
           return;
         }
+
+        // Apply immediately to local UI & local cache, then push to Firestore
         setData(result.data);
-        try {
-          localStorage.setItem('rijal_al_fajr_seeded', 'true');
-        } catch {
-          // ignore
-        }
+        saveMosqueLocalCache(mosqueId, result.data);
         setIsSettingsOpen(false);
+
+        await importBackupToMosqueFirestore(mosqueId, result.data);
+
         showToast(
-          `تمت استعادة النسخة الاحتياطية بنجاح (${result.data.students.length} طالب و ${result.data.attendance.length} سجل).`,
+          `تمت استعادة ورفع النسخة الاحتياطية إلى المسجد (${result.data.students.length} طالب و ${result.data.attendance.length} سجل).`,
           'success'
         );
       } catch {
-        showToast('تعذّر قراءة ملف JSON، تأكد من اختيار نسخة احتياطية صالحة.', 'error');
+        showToast('تعذّر قراءة ملف JSON أو رفعه، تأكد من اختيار نسخة احتياطية صالحة.', 'error');
       }
     },
     [showToast]
   );
 
+  // =========================================================================
+  // Auth / Role Screen Routing
+  // =========================================================================
+  if (!authResolved && !session) {
+    return (
+      <div
+        className="flex min-h-dvh items-center justify-center p-6"
+        style={{ backgroundColor: 'var(--bg)', color: 'var(--text)' }}
+      >
+        <div className="text-center">
+          <div className="mx-auto h-10 w-10 animate-spin rounded-full border-3 border-[#F5C249] border-t-transparent" />
+          <p className="font-display mt-3 text-sm font-bold" style={{ color: 'var(--text-muted)' }}>
+            جاري تهيئة رجال الفجر...
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!session) {
+    return (
+      <LoginView
+        theme={theme}
+        onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+      />
+    );
+  }
+
+  // Supervisor signed in, but no mosque matched in Firestore
+  if (session.role === 'supervisor' && !activeMosque) {
+    return (
+      <div
+        className="flex min-h-dvh flex-col"
+        style={{ backgroundColor: 'var(--bg)', color: 'var(--text)' }}
+      >
+        <TopBar
+          todayDateLabel={todayDateLabel}
+          mosqueName={null}
+          isSuperAdminDashboard={false}
+          presentToday={0}
+          totalStudents={0}
+          todayPercent={0}
+          isOnline={isOnline}
+          hasPendingWrites={hasPendingWrites}
+          theme={theme}
+          onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+          onSignOut={handleSignOut}
+        />
+
+        <main className="mx-auto flex w-full max-w-lg flex-1 items-center justify-center p-6">
+          <div
+            className="w-full rounded-3xl border p-8 text-center shadow-lg"
+            style={{
+              backgroundColor: 'var(--surface)',
+              borderColor: 'var(--border)',
+            }}
+          >
+            <Building2 className="mx-auto h-12 w-12" style={{ color: 'var(--gold)' }} />
+            <h2 className="font-display mt-4 text-lg font-extrabold">
+              {unassignedSupervisorEmail
+                ? 'لا يوجد مسجد مرتبط بهذا الحساب'
+                : 'جاري تحميل بيانات المسجد...'}
+            </h2>
+            <p className="mt-2 text-sm leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+              {unassignedSupervisorEmail
+                ? `الحساب (${unassignedSupervisorEmail}) غير مرتبط بأي مسجد حالياً. يرجى التواصل مع المشرف العام لإضافته.`
+                : 'يرجى الانتظار لحظات لمزامنة بيانات مسجدك.'}
+            </p>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="font-display mt-6 inline-flex h-11 items-center gap-2 rounded-xl px-5 text-sm font-bold text-white"
+              style={{ backgroundColor: 'var(--absent)' }}
+            >
+              <LogOut className="h-4 w-4" />
+              <span>تسجيل الخروج</span>
+            </button>
+          </div>
+        </main>
+        <Toast toast={toast} />
+      </div>
+    );
+  }
+
+  // Super Admin Dashboard view (no mosque opened yet)
+  const showingAdminDashboard = isSuperAdmin && !activeMosque;
+
+  if (showingAdminDashboard) {
+    return (
+      <div
+        className="min-h-dvh flex flex-col transition-colors duration-200"
+        style={{ backgroundColor: 'var(--bg)', color: 'var(--text)' }}
+      >
+        <TopBar
+          todayDateLabel={todayDateLabel}
+          mosqueName={null}
+          isSuperAdminDashboard={true}
+          presentToday={0}
+          totalStudents={0}
+          todayPercent={0}
+          isOnline={isOnline}
+          hasPendingWrites={hasPendingWrites}
+          theme={theme}
+          onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+          onSignOut={handleSignOut}
+        />
+
+        <main className="mx-auto w-full max-w-7xl flex-1 px-4 pt-5 pb-12 sm:px-6">
+          <SuperAdminDashboard
+            aggregates={mosqueAggregates}
+            year={selectedYear}
+            monthIndex={selectedMonth}
+            todayKey={todayKey}
+            todayDateLabel={todayDateLabel}
+            onPrevMonth={handlePrevMonth}
+            onNextMonth={handleNextMonth}
+            onSelectMosque={handleSelectMosque}
+            onOpenAddMosque={() => setIsAddMosqueOpen(true)}
+            onExportAllExcel={handleExportAllMosquesExcel}
+            isExportingExcel={isExportingAllExcel}
+          />
+        </main>
+
+        <AddMosqueModal
+          isOpen={isAddMosqueOpen}
+          onClose={() => setIsAddMosqueOpen(false)}
+          onCreated={(created) => {
+            setIsAddMosqueOpen(false);
+            showToast(`تم إنشاء «${created.name}» وحساب المشرف بنجاح.`, 'success');
+          }}
+        />
+
+        <Toast toast={toast} />
+      </div>
+    );
+  }
+
+  // Mosque Workspace (for Supervisor OR Super Admin viewing a specific Mosque)
   return (
     <div
       className="min-h-dvh flex flex-col transition-colors duration-200"
       style={{ backgroundColor: 'var(--bg)', color: 'var(--text)' }}
     >
-      {/* Top Sticky App Bar */}
       <TopBar
         todayDateLabel={todayDateLabel}
+        mosqueName={activeMosque?.name ?? null}
+        isSuperAdminDashboard={false}
         presentToday={todayStats.present}
         totalStudents={todayStats.total}
         todayPercent={todayStats.percent}
+        isOnline={isOnline}
+        hasPendingWrites={hasPendingWrites}
         theme={theme}
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
         onOpenSettings={() => setIsSettingsOpen(true)}
+        onSignOut={handleSignOut}
       />
+
+      {/* Super Admin Back-to-Dashboard Strip */}
+      {isSuperAdmin && activeMosque && (
+        <div
+          className="border-b px-4 py-2.5 sm:px-6"
+          style={{
+            backgroundColor: 'var(--gold-container)',
+            borderColor: 'var(--border)',
+          }}
+        >
+          <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2">
+            <div
+              className="font-display flex items-center gap-2 text-xs font-bold sm:text-sm"
+              style={{ color: 'var(--on-gold-container)' }}
+            >
+              <Building2 className="h-4 w-4 shrink-0" />
+              <span>أنت تستعرض حالياً: {activeMosque.name}</span>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleBackToAdminDashboard}
+              className="font-display flex h-9 items-center gap-1.5 rounded-xl bg-[#0B182E] px-3.5 text-xs font-extrabold text-[#F5C249] transition-transform active:scale-95 whitespace-nowrap"
+            >
+              <ArrowRight className="h-4 w-4 shrink-0" />
+              <span>العودة للوحة المشرف العام</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Responsive Body: Right Nav Rail (>=700px) + Main Content */}
       <div className="mx-auto flex w-full max-w-7xl flex-1">
@@ -469,7 +1079,6 @@ export default function App() {
         onRestoreBackupFile={handleRestoreBackupFile}
       />
 
-      {/* Toast & Offline Banner */}
       <Toast toast={toast} />
     </div>
   );
