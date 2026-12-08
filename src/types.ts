@@ -50,6 +50,7 @@ export interface MosqueDoc {
   id: string;
   name: string;
   supervisorEmail: string;
+  supervisorPassword?: string;
   createdAt: number;
   lastSyncAt: number;
 }

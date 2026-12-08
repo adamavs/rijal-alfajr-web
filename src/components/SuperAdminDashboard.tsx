@@ -5,10 +5,16 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  Copy,
+  Eye,
+  EyeOff,
   FileSpreadsheet,
+  KeyRound,
   Mail,
+  Pencil,
   Plus,
   Search,
+  Trash2,
   Users,
 } from 'lucide-react';
 import { AttendanceStatus, MosqueAggregate, MosqueDoc } from '../types';
@@ -25,6 +31,9 @@ interface SuperAdminDashboardProps {
   onNextMonth: () => void;
   onSelectMosque: (mosque: MosqueDoc) => void;
   onOpenAddMosque: () => void;
+  onEditMosque: (mosque: MosqueDoc) => void;
+  onDeleteMosque: (mosque: MosqueDoc) => void;
+  onCopyMosqueCredentials: (mosque: MosqueDoc) => void;
   onExportAllExcel: () => void;
   isExportingExcel: boolean;
 }
@@ -66,12 +75,20 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
   onNextMonth,
   onSelectMosque,
   onOpenAddMosque,
+  onEditMosque,
+  onDeleteMosque,
+  onCopyMosqueCredentials,
   onExportAllExcel,
   isExportingExcel,
 }) => {
   const [query, setQuery] = useState('');
+  const [visiblePasswords, setVisiblePasswords] = useState<Record<string, boolean>>({});
   const monthLabel = useMemo(() => formatArabicMonthYear(year, monthIndex), [year, monthIndex]);
   const monthPrefix = useMemo(() => getMonthPrefix(year, monthIndex), [year, monthIndex]);
+
+  const togglePasswordVisibility = (mosqueId: string) => {
+    setVisiblePasswords((prev) => ({ ...prev, [mosqueId]: !prev[mosqueId] }));
+  };
 
   const mosqueMetrics = useMemo(() => {
     return aggregates.map((agg) => {
@@ -267,7 +284,7 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
         </div>
       </section>
 
-      {/* Search Bar */}
+      {/* Search Bar (without placeholder examples) */}
       {aggregates.length > 0 && (
         <div className="relative">
           <Search
@@ -298,14 +315,8 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
             borderColor: 'var(--border-subtle)',
           }}
         >
-          <Building2
-            className="mx-auto h-10 w-10"
-            style={{ color: 'var(--gold)' }}
-          />
-          <p
-            className="font-display mt-3 text-lg font-bold"
-            style={{ color: 'var(--text)' }}
-          >
+          <Building2 className="mx-auto h-10 w-10" style={{ color: 'var(--gold)' }} />
+          <p className="font-display mt-3 text-lg font-bold" style={{ color: 'var(--text)' }}>
             لا توجد مساجد مضافة بعد
           </p>
           <p className="mt-1 text-sm" style={{ color: 'var(--text-muted)' }}>
@@ -335,6 +346,10 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
       ) : (
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
           {filteredMosques.map((item) => {
+            const { mosque } = item;
+            const hasPassword = Boolean(mosque.supervisorPassword);
+            const isPasswordShown = Boolean(visiblePasswords[mosque.id]);
+
             const commitmentStyle =
               item.commitment >= 80
                 ? { backgroundColor: 'var(--present-bg)', color: 'var(--present)' }
@@ -344,19 +359,19 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
 
             return (
               <article
-                key={item.mosque.id}
-                className="flex flex-col justify-between gap-4 rounded-2xl border p-5 transition-colors"
+                key={mosque.id}
+                className="flex flex-col justify-between gap-4 rounded-2xl border p-4 sm:p-5 transition-colors"
                 style={{
                   backgroundColor: 'var(--surface)',
                   borderColor: 'var(--border-subtle)',
                 }}
               >
-                <div className="space-y-3">
-                  {/* Card Top Header */}
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="flex min-w-0 items-start gap-3">
+                <div className="space-y-3.5">
+                  {/* Card Top Header: Mosque Title + Clean Edit/Delete Buttons */}
+                  <div className="flex items-start justify-between gap-2.5">
+                    <div className="flex min-w-0 items-center gap-2.5">
                       <div
-                        className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl"
+                        className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl"
                         style={{
                           backgroundColor: 'var(--gold-container)',
                           color: 'var(--gold)',
@@ -364,32 +379,143 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                       >
                         <Building2 className="h-5 w-5" />
                       </div>
-                      <div className="min-w-0">
-                        <h3
-                          className="font-display truncate text-base font-extrabold"
-                          style={{ color: 'var(--text)' }}
-                          title={item.mosque.name}
-                        >
-                          {item.mosque.name}
-                        </h3>
-                        <div
-                          className="mt-0.5 flex items-center gap-1.5 truncate text-xs"
-                          style={{ color: 'var(--text-muted)' }}
-                        >
-                          <Mail className="h-3.5 w-3.5 shrink-0" />
-                          <span className="truncate" dir="ltr">
-                            {item.mosque.supervisorEmail}
-                          </span>
-                        </div>
-                      </div>
+                      <h3
+                        className="font-display truncate text-base font-extrabold leading-snug"
+                        style={{ color: 'var(--text)' }}
+                        title={mosque.name}
+                      >
+                        {mosque.name}
+                      </h3>
                     </div>
 
-                    <span
-                      className="font-display tabular-nums shrink-0 rounded-full px-2.5 py-1 text-xs font-extrabold"
-                      style={commitmentStyle}
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => onEditMosque(mosque)}
+                        title="تعديل بيانات المسجد"
+                        aria-label={`تعديل ${mosque.name}`}
+                        className="flex h-9 w-9 items-center justify-center rounded-xl border transition-transform active:scale-95"
+                        style={{
+                          backgroundColor: 'var(--card-elevated)',
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--gold)',
+                        }}
+                      >
+                        <Pencil className="h-4 w-4" />
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => onDeleteMosque(mosque)}
+                        title="حذف المسجد نهائياً"
+                        aria-label={`حذف ${mosque.name}`}
+                        className="flex h-9 w-9 items-center justify-center rounded-xl border transition-transform active:scale-95"
+                        style={{
+                          backgroundColor: 'var(--absent-bg)',
+                          borderColor: 'transparent',
+                          color: 'var(--absent)',
+                        }}
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Supervisor Login Credentials Box */}
+                  <div
+                    className="space-y-2 rounded-xl border p-3 text-xs"
+                    style={{
+                      backgroundColor: 'var(--card-elevated)',
+                      borderColor: 'var(--border-subtle)',
+                    }}
+                  >
+                    {/* Email Row */}
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className="flex shrink-0 items-center gap-1.5"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        <Mail className="h-3.5 w-3.5" />
+                        <span>البريد:</span>
+                      </span>
+                      <span
+                        className="truncate font-semibold"
+                        style={{ color: 'var(--text)' }}
+                        dir="ltr"
+                        title={mosque.supervisorEmail}
+                      >
+                        {mosque.supervisorEmail}
+                      </span>
+                    </div>
+
+                    {/* Password Row with Eye Toggle */}
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className="flex shrink-0 items-center gap-1.5"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        <KeyRound className="h-3.5 w-3.5" />
+                        <span>كلمة السر:</span>
+                      </span>
+
+                      {hasPassword ? (
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span
+                            className="truncate font-mono font-semibold"
+                            style={{ color: 'var(--text)' }}
+                            dir="ltr"
+                          >
+                            {isPasswordShown ? mosque.supervisorPassword : '••••••••'}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => togglePasswordVisibility(mosque.id)}
+                            title={isPasswordShown ? 'إخفاء كلمة السر' : 'إظهار كلمة السر'}
+                            aria-label={isPasswordShown ? 'إخفاء كلمة السر' : 'إظهار كلمة السر'}
+                            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition-colors"
+                            style={{
+                              backgroundColor: 'var(--surface)',
+                              color: 'var(--gold)',
+                            }}
+                          >
+                            {isPasswordShown ? (
+                              <EyeOff className="h-3.5 w-3.5" />
+                            ) : (
+                              <Eye className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => onEditMosque(mosque)}
+                          className="font-display text-[11px] font-bold underline underline-offset-2"
+                          style={{ color: 'var(--excused)' }}
+                        >
+                          غير محفوظة - اضغط تعديل
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Copy Credentials Action */}
+                    <div
+                      className="flex items-center justify-end border-t pt-2"
+                      style={{ borderColor: 'var(--border-subtle)' }}
                     >
-                      {item.commitment}%
-                    </span>
+                      <button
+                        type="button"
+                        onClick={() => onCopyMosqueCredentials(mosque)}
+                        className="font-display inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-bold transition-transform active:scale-95"
+                        style={{
+                          backgroundColor: 'var(--gold-container)',
+                          borderColor: 'var(--gold)',
+                          color: 'var(--on-gold-container)',
+                        }}
+                      >
+                        <Copy className="h-3.5 w-3.5 shrink-0" />
+                        <span>نسخ بيانات الدخول</span>
+                      </button>
+                    </div>
                   </div>
 
                   {/* Stats Grid */}
@@ -443,7 +569,7 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                     <Clock className="h-3.5 w-3.5 shrink-0" />
                     <span>آخر مزامنة:</span>
                     <span className="font-display tabular-nums font-semibold">
-                      {formatSyncTimestamp(item.mosque.lastSyncAt)}
+                      {formatSyncTimestamp(mosque.lastSyncAt)}
                     </span>
                   </div>
                 </div>
@@ -451,7 +577,7 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                 {/* Enter Mosque Button */}
                 <button
                   type="button"
-                  onClick={() => onSelectMosque(item.mosque)}
+                  onClick={() => onSelectMosque(mosque)}
                   className="font-display flex h-11 w-full items-center justify-center gap-2 rounded-xl border text-sm font-bold transition-transform active:scale-[0.98]"
                   style={{
                     backgroundColor: 'var(--primary-container)',

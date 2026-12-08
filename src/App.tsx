@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { ArrowRight, Building2, LogOut } from 'lucide-react';
-import { auth, SUPER_ADMIN_EMAIL } from './firebase';
+import { auth, deleteSupervisorAuthAccount, SUPER_ADMIN_EMAIL } from './firebase';
 import {
   ActiveTab,
   AttendanceRecord,
@@ -35,6 +35,7 @@ import {
 } from './utils/reports';
 import { exportAllMosquesExcel, exportMonthlyExcel } from './utils/excelExport';
 import {
+  deleteMosqueCompletely,
   deleteStudentFromFirestore,
   importBackupToMosqueFirestore,
   loadCachedSession,
@@ -62,6 +63,7 @@ import { Toast, ToastMessage } from './components/Toast';
 import { LoginView } from './components/LoginView';
 import { SuperAdminDashboard } from './components/SuperAdminDashboard';
 import { AddMosqueModal } from './components/AddMosqueModal';
+import { EditMosqueModal } from './components/EditMosqueModal';
 
 function getInitialMosqueFromSession(session: CachedSession | null): MosqueDoc | null {
   if (!session?.mosqueId) return null;
@@ -101,6 +103,9 @@ export default function App() {
   const [allMosques, setAllMosques] = useState<MosqueDoc[]>([]);
   const [mosqueDataMap, setMosqueDataMap] = useState<Record<string, AppDataState>>({});
   const [isAddMosqueOpen, setIsAddMosqueOpen] = useState(false);
+  const [editingMosque, setEditingMosque] = useState<MosqueDoc | null>(null);
+  const [deletingMosque, setDeletingMosque] = useState<MosqueDoc | null>(null);
+  const [isDeletingMosque, setIsDeletingMosque] = useState(false);
   const [isExportingAllExcel, setIsExportingAllExcel] = useState(false);
 
   // Connectivity & Firestore pending writes telemetry
@@ -495,6 +500,62 @@ export default function App() {
       showToast('حدث خطأ أثناء تسجيل الخروج.', 'error');
     }
   }, [showToast]);
+
+  const handleCopyMosqueCredentials = useCallback(
+    async (mosque: MosqueDoc) => {
+      const appUrl =
+        typeof window !== 'undefined'
+          ? `${window.location.origin}${window.location.pathname}`
+          : '';
+      const passwordLine = mosque.supervisorPassword
+        ? `🔑 كلمة المرور: ${mosque.supervisorPassword}`
+        : '🔑 كلمة المرور: (غير محفوظة — يرجى تحديثها من لوحة المشرف العام)';
+
+      const message = [
+        `🌙 *بيانات الدخول لتطبيق رجال الفجر*`,
+        `🕌 *المسجد:* ${mosque.name}`,
+        `🔗 *رابط التطبيق:* ${appUrl}`,
+        `📧 *البريد الإلكتروني:* ${mosque.supervisorEmail}`,
+        passwordLine,
+        `━━━━━━━━━━━━━━━━━━━━`,
+        `✨ نسأل الله لكم التوفيق والإعانة في متابعة رجال الفجر 🤲`,
+      ].join('\n');
+
+      const copied = await copyTextToClipboard(message);
+      if (copied) {
+        showToast(`تم نسخ بيانات الدخول الخاصة بـ «${mosque.name}».`, 'success');
+      } else {
+        showToast('تعذّر النسخ التلقائي، يرجى المحاولة مرة أخرى.', 'error');
+      }
+    },
+    [showToast]
+  );
+
+  const handleConfirmDeleteMosque = useCallback(async () => {
+    if (!deletingMosque) return;
+    const target = deletingMosque;
+    setIsDeletingMosque(true);
+
+    try {
+      // 1 & 2. Delete all subcollections (students, attendance) via writeBatch + mosque doc
+      await deleteMosqueCompletely(target.id);
+
+      // 3. Best-effort deletion of the supervisor's Firebase Auth account if password is saved
+      if (target.supervisorPassword && (typeof navigator === 'undefined' || navigator.onLine)) {
+        await deleteSupervisorAuthAccount(
+          target.supervisorEmail,
+          target.supervisorPassword
+        );
+      }
+
+      setDeletingMosque(null);
+      showToast(`تم حذف «${target.name}» وجميع طلابه وسجلاته نهائياً.`, 'info');
+    } catch {
+      showToast('حدث خطأ أثناء حذف المسجد، يرجى المحاولة مرة أخرى.', 'error');
+    } finally {
+      setIsDeletingMosque(false);
+    }
+  }, [deletingMosque, showToast]);
 
   // =========================================================================
   // Attendance Actions (Optimistic Local + Offline-First Firestore)
@@ -902,6 +963,9 @@ export default function App() {
             onNextMonth={handleNextMonth}
             onSelectMosque={handleSelectMosque}
             onOpenAddMosque={() => setIsAddMosqueOpen(true)}
+            onEditMosque={(m) => setEditingMosque(m)}
+            onDeleteMosque={(m) => setDeletingMosque(m)}
+            onCopyMosqueCredentials={handleCopyMosqueCredentials}
             onExportAllExcel={handleExportAllMosquesExcel}
             isExportingExcel={isExportingAllExcel}
           />
@@ -914,6 +978,29 @@ export default function App() {
             setIsAddMosqueOpen(false);
             showToast(`تم إنشاء «${created.name}» وحساب المشرف بنجاح.`, 'success');
           }}
+        />
+
+        <EditMosqueModal
+          mosque={editingMosque}
+          onClose={() => setEditingMosque(null)}
+          onSaved={(updatedName) => {
+            setEditingMosque(null);
+            showToast(`تم حفظ تعديلات «${updatedName}» بنجاح.`, 'success');
+          }}
+        />
+
+        <ConfirmDialog
+          isOpen={Boolean(deletingMosque)}
+          title="تأكيد حذف المسجد نهائياً"
+          message={
+            deletingMosque
+              ? `تحذير: حذف «${deletingMosque.name}» سيزيل المسجد وجميع طلابه وسجلات الحضور الخاصة به نهائياً ولا يمكن التراجع عن هذا الإجراء.`
+              : ''
+          }
+          confirmLabel="تأكيد الحذف النهائي"
+          isLoading={isDeletingMosque}
+          onConfirm={handleConfirmDeleteMosque}
+          onCancel={() => !isDeletingMosque && setDeletingMosque(null)}
         />
 
         <Toast toast={toast} />

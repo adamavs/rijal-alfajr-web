@@ -81,8 +81,8 @@ export const AddMosqueModal: React.FC<AddMosqueModalProps> = ({
       // 1. Create supervisor account via temporary Secondary Firebase app
       await createSupervisorAuthAccount(normalizedEmail, password);
 
-      // 2. Create mosque document in Firestore
-      const createdMosque = await createMosqueDocument(trimmedName, normalizedEmail);
+      // 2. Create mosque document in Firestore (including supervisorPassword for admin display)
+      const createdMosque = await createMosqueDocument(trimmedName, normalizedEmail, password);
       onCreated(createdMosque);
     } catch (err) {
       const code =

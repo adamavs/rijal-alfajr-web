@@ -110,6 +110,8 @@ export function parseMosqueDoc(id: string, data: DocumentData): MosqueDoc {
     name: typeof data.name === 'string' ? data.name.trim() : 'مسجد بدون اسم',
     supervisorEmail:
       typeof data.supervisorEmail === 'string' ? data.supervisorEmail.trim().toLowerCase() : '',
+    supervisorPassword:
+      typeof data.supervisorPassword === 'string' ? data.supervisorPassword : '',
     createdAt: toEpochMillis(data.createdAt, now),
     lastSyncAt: toEpochMillis(data.lastSyncAt, toEpochMillis(data.createdAt, now)),
   };
@@ -261,7 +263,8 @@ async function touchMosqueLastSync(mosqueId: string): Promise<void> {
 
 export async function createMosqueDocument(
   name: string,
-  supervisorEmail: string
+  supervisorEmail: string,
+  supervisorPassword: string
 ): Promise<MosqueDoc> {
   const now = Date.now();
   const normalizedEmail = supervisorEmail.trim().toLowerCase();
@@ -269,6 +272,7 @@ export async function createMosqueDocument(
   const docRef = await addDoc(collection(db, 'mosques'), {
     name: trimmedName,
     supervisorEmail: normalizedEmail,
+    supervisorPassword,
     createdAt: now,
     lastSyncAt: now,
   });
@@ -276,9 +280,79 @@ export async function createMosqueDocument(
     id: docRef.id,
     name: trimmedName,
     supervisorEmail: normalizedEmail,
+    supervisorPassword,
     createdAt: now,
     lastSyncAt: now,
   };
+}
+
+export async function updateMosqueDocument(
+  mosqueId: string,
+  updates: {
+    name: string;
+    supervisorEmail?: string;
+    supervisorPassword?: string;
+  }
+): Promise<void> {
+  const mosqueRef = doc(db, 'mosques', mosqueId);
+  const payload: Record<string, unknown> = {
+    name: updates.name.trim(),
+    lastSyncAt: Date.now(),
+  };
+  if (updates.supervisorEmail !== undefined) {
+    payload.supervisorEmail = updates.supervisorEmail.trim().toLowerCase();
+  }
+  if (updates.supervisorPassword !== undefined) {
+    payload.supervisorPassword = updates.supervisorPassword;
+  }
+
+  const writePromise = setDoc(mosqueRef, payload, { merge: true });
+  if (typeof navigator === 'undefined' || navigator.onLine) {
+    await writePromise;
+  } else {
+    writePromise.catch(() => {});
+  }
+}
+
+/**
+ * Deletes all documents in mosques/{mosqueId}/students and mosques/{mosqueId}/attendance
+ * using chunked writeBatch operations, then deletes mosques/{mosqueId} itself and local mirror.
+ */
+export async function deleteMosqueCompletely(mosqueId: string): Promise<void> {
+  const studentsCol = collection(db, 'mosques', mosqueId, 'students');
+  const attendanceCol = collection(db, 'mosques', mosqueId, 'attendance');
+
+  const [studentsSnap, attendanceSnap] = await Promise.all([
+    getDocs(studentsCol),
+    getDocs(attendanceCol),
+  ]);
+
+  const refsToDelete = [
+    ...studentsSnap.docs.map((d) => d.ref),
+    ...attendanceSnap.docs.map((d) => d.ref),
+    doc(db, 'mosques', mosqueId),
+  ];
+
+  const CHUNK_SIZE = 400;
+  for (let i = 0; i < refsToDelete.length; i += CHUNK_SIZE) {
+    const batch = writeBatch(db);
+    const slice = refsToDelete.slice(i, i + CHUNK_SIZE);
+    for (const ref of slice) {
+      batch.delete(ref);
+    }
+    const commitPromise = batch.commit();
+    if (typeof navigator === 'undefined' || navigator.onLine) {
+      await commitPromise;
+    } else {
+      commitPromise.catch(() => {});
+    }
+  }
+
+  try {
+    localStorage.removeItem(`${MOSQUE_CACHE_PREFIX}${mosqueId}`);
+  } catch {
+    // ignore storage errors
+  }
 }
 
 export function upsertStudentInFirestore(mosqueId: string, student: Student): void {

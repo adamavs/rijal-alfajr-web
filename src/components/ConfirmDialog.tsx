@@ -1,11 +1,12 @@
 import React from 'react';
-import { AlertTriangle } from 'lucide-react';
+import { AlertTriangle, Loader2 } from 'lucide-react';
 
 interface ConfirmDialogProps {
   isOpen: boolean;
   title: string;
   message: string;
   confirmLabel: string;
+  isLoading?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
 }
@@ -15,6 +16,7 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
   title,
   message,
   confirmLabel,
+  isLoading = false,
   onConfirm,
   onCancel,
 }) => {
@@ -26,7 +28,7 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
       role="alertdialog"
       aria-modal="true"
       aria-labelledby="confirm-dialog-title"
-      onClick={onCancel}
+      onClick={() => !isLoading && onCancel()}
     >
       <div
         className="w-full max-w-sm rounded-3xl border p-6 shadow-2xl"
@@ -66,17 +68,20 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
         <div className="mt-6 flex items-center gap-2.5">
           <button
             type="button"
+            disabled={isLoading}
             onClick={onConfirm}
-            className="font-display h-11 flex-1 rounded-xl text-sm font-extrabold text-white transition-transform active:scale-[0.98]"
+            className="font-display flex h-11 flex-1 items-center justify-center gap-2 rounded-xl text-sm font-extrabold text-white transition-transform active:scale-[0.98] disabled:opacity-65"
             style={{ backgroundColor: 'var(--absent)' }}
           >
-            {confirmLabel}
+            {isLoading && <Loader2 className="h-4 w-4 animate-spin" />}
+            <span>{confirmLabel}</span>
           </button>
 
           <button
             type="button"
+            disabled={isLoading}
             onClick={onCancel}
-            className="font-display h-11 flex-1 rounded-xl border text-sm font-bold"
+            className="font-display h-11 flex-1 rounded-xl border text-sm font-bold disabled:opacity-50"
             style={{
               backgroundColor: 'var(--card-elevated)',
               borderColor: 'var(--border-subtle)',

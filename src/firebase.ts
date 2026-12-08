@@ -2,9 +2,12 @@ import { deleteApp, getApps, initializeApp, FirebaseApp } from 'firebase/app';
 import {
   browserLocalPersistence,
   createUserWithEmailAndPassword,
+  deleteUser,
   getAuth,
   setPersistence,
+  signInWithEmailAndPassword,
   signOut,
+  updatePassword,
 } from 'firebase/auth';
 import {
   Firestore,
@@ -48,6 +51,10 @@ function initOfflineFirestore(firebaseApp: FirebaseApp): Firestore {
 
 export const db: Firestore = initOfflineFirestore(app);
 
+function createUniqueSecondaryApp(): FirebaseApp {
+  return initializeApp(firebaseConfig, `Secondary-${Date.now()}`);
+}
+
 /**
  * Creates a supervisor account in Firebase Auth using a temporary Secondary app
  * so the Super Admin remains signed in on the primary app instance.
@@ -57,14 +64,7 @@ export async function createSupervisorAuthAccount(
   password: string
 ): Promise<string> {
   const normalizedEmail = email.trim().toLowerCase();
-
-  // Clean up any stale "Secondary" app if a previous attempt crashed mid-way
-  const stale = getApps().find((a) => a.name === 'Secondary');
-  if (stale) {
-    await deleteApp(stale).catch(() => {});
-  }
-
-  const secondaryApp = initializeApp(firebaseConfig, 'Secondary');
+  const secondaryApp = createUniqueSecondaryApp();
   const secondaryAuth = getAuth(secondaryApp);
 
   try {
@@ -74,6 +74,62 @@ export async function createSupervisorAuthAccount(
       password
     );
     return credential.user.uid;
+  } finally {
+    await signOut(secondaryAuth).catch(() => {});
+    await deleteApp(secondaryApp).catch(() => {});
+  }
+}
+
+/**
+ * Updates an existing supervisor's password via a temporary Secondary Firebase App
+ * without affecting the Super Admin's active session.
+ */
+export async function updateSupervisorAuthPassword(
+  email: string,
+  oldPassword: string,
+  newPassword: string
+): Promise<void> {
+  const normalizedEmail = email.trim().toLowerCase();
+  const secondaryApp = createUniqueSecondaryApp();
+  const secondaryAuth = getAuth(secondaryApp);
+
+  try {
+    const credential = await signInWithEmailAndPassword(
+      secondaryAuth,
+      normalizedEmail,
+      oldPassword
+    );
+    await updatePassword(credential.user, newPassword);
+  } finally {
+    await signOut(secondaryAuth).catch(() => {});
+    await deleteApp(secondaryApp).catch(() => {});
+  }
+}
+
+/**
+ * Best-effort deletion of a supervisor's Auth account using a temporary Secondary app.
+ * Returns true if deleted, false if credentials failed or account was already removed.
+ */
+export async function deleteSupervisorAuthAccount(
+  email: string,
+  password: string
+): Promise<boolean> {
+  const normalizedEmail = email.trim().toLowerCase();
+  if (!normalizedEmail || !password) return false;
+
+  const secondaryApp = createUniqueSecondaryApp();
+  const secondaryAuth = getAuth(secondaryApp);
+
+  try {
+    const credential = await signInWithEmailAndPassword(
+      secondaryAuth,
+      normalizedEmail,
+      password
+    );
+    await deleteUser(credential.user);
+    return true;
+  } catch {
+    return false;
   } finally {
     await signOut(secondaryAuth).catch(() => {});
     await deleteApp(secondaryApp).catch(() => {});
