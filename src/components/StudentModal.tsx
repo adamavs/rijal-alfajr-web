@@ -102,7 +102,6 @@ export const StudentModal: React.FC<StudentModalProps> = ({
                 setName(e.target.value);
                 if (error) setError('');
               }}
-              placeholder="مثال: عبد الله سعيد القحطاني"
               className="h-12 w-full rounded-xl border px-3.5 text-sm outline-none"
               style={{
                 backgroundColor: 'var(--card-elevated)',
@@ -131,7 +130,6 @@ export const StudentModal: React.FC<StudentModalProps> = ({
               dir="ltr"
               value={phone}
               onChange={(e) => setPhone(e.target.value)}
-              placeholder="0551234567"
               className="h-12 w-full rounded-xl border px-3.5 text-right text-sm outline-none tabular-nums"
               style={{
                 backgroundColor: 'var(--card-elevated)',
@@ -154,7 +152,6 @@ export const StudentModal: React.FC<StudentModalProps> = ({
               rows={2}
               value={note}
               onChange={(e) => setNote(e.target.value)}
-              placeholder="مثال: حلقة النور — يسكن بجوار المسجد"
               className="w-full rounded-xl border p-3 text-sm outline-none"
               style={{
                 backgroundColor: 'var(--card-elevated)',
