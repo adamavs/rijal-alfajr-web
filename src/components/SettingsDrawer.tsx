@@ -1,0 +1,405 @@
+import React, { useRef, useState } from 'react';
+import {
+  Copy,
+  Download,
+  FileJson,
+  FileSpreadsheet,
+  HardDriveUpload,
+  Share2,
+  Smartphone,
+  X,
+} from 'lucide-react';
+import { usePWAInstall } from '../hooks/usePWAInstall';
+
+interface SettingsDrawerProps {
+  isOpen: boolean;
+  monthLabel: string;
+  studentCount: number;
+  recordCount: number;
+  onClose: () => void;
+  onCopyWhatsApp: () => void;
+  onShareReport: () => void;
+  onExportExcel: () => void;
+  onExportCsv: () => void;
+  onExportBackup: () => void;
+  onRestoreBackupFile: (file: File) => void;
+}
+
+export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
+  isOpen,
+  monthLabel,
+  studentCount,
+  recordCount,
+  onClose,
+  onCopyWhatsApp,
+  onShareReport,
+  onExportExcel,
+  onExportCsv,
+  onExportBackup,
+  onRestoreBackupFile,
+}) => {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
+  const [showIOSGuide, setShowIOSGuide] = useState(false);
+
+  if (!isOpen) return null;
+
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) {
+      onRestoreBackupFile(file);
+    }
+    e.target.value = '';
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 backdrop-blur-xs sm:items-stretch sm:justify-end"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="settings-drawer-title"
+      onClick={onClose}
+    >
+      <div
+        className="flex max-h-[90dvh] w-full flex-col overflow-hidden rounded-t-3xl border shadow-2xl sm:h-full sm:max-h-none sm:max-w-md sm:rounded-none sm:rounded-r-3xl"
+        style={{
+          backgroundColor: 'var(--surface)',
+          borderColor: 'var(--border)',
+        }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Mobile drag affordance */}
+        <div className="mx-auto mt-3 h-1.5 w-10 rounded-full bg-slate-500/30 sm:hidden" />
+
+        {/* Drawer Header */}
+        <div
+          className="flex items-center justify-between gap-3 border-b px-5 py-4"
+          style={{ borderColor: 'var(--border-subtle)' }}
+        >
+          <div>
+            <h2
+              id="settings-drawer-title"
+              className="font-display text-lg font-extrabold"
+              style={{ color: 'var(--text)' }}
+            >
+              التقارير وحفظ البيانات
+            </h2>
+            <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+              {studentCount} طالب · {recordCount} سجل حضور · شهر {monthLabel}
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="إغلاق القائمة"
+            className="flex h-10 w-10 items-center justify-center rounded-xl transition-colors"
+            style={{
+              backgroundColor: 'var(--card-elevated)',
+              color: 'var(--text-muted)',
+            }}
+          >
+            <X className="h-5 w-5" />
+          </button>
+        </div>
+
+        {/* Drawer Content */}
+        <div className="fajr-scroll flex-1 space-y-5 overflow-y-auto p-5">
+          {/* Group 1: Daily Reports */}
+          <div className="space-y-2.5">
+            <h3
+              className="font-display text-xs font-extrabold"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              تقرير اليوم السريع
+            </h3>
+
+            <button
+              type="button"
+              onClick={() => {
+                onCopyWhatsApp();
+                onClose();
+              }}
+              className="flex w-full items-center gap-3 rounded-2xl border p-3.5 text-right transition-transform active:scale-[0.98]"
+              style={{
+                backgroundColor: 'var(--gold-container)',
+                borderColor: 'var(--gold)',
+                color: 'var(--on-gold-container)',
+              }}
+            >
+              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#F5C249] text-[#0B182E]">
+                <Copy className="h-5 w-5" />
+              </span>
+              <div className="min-w-0 flex-1">
+                <div className="font-display text-sm font-extrabold">
+                  نسخ تقرير اليوم للواتساب
+                </div>
+                <div className="text-xs opacity-80">
+                  تقرير منسّق بالأسماء والملخص وجاهز للإرسال
+                </div>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                onShareReport();
+                onClose();
+              }}
+              className="flex w-full items-center gap-3 rounded-2xl border p-3.5 text-right transition-transform active:scale-[0.98]"
+              style={{
+                backgroundColor: 'var(--card-elevated)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text)',
+              }}
+            >
+              <span
+                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl"
+                style={{
+                  backgroundColor: 'var(--secondary-container)',
+                  color: 'var(--secondary)',
+                }}
+              >
+                <Share2 className="h-5 w-5" />
+              </span>
+              <div className="min-w-0 flex-1">
+                <div className="font-display text-sm font-bold">مشاركة التقرير</div>
+                <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                  مشاركة مباشرة عبر تطبيقات الجهاز أو النسخ التلقائي
+                </div>
+              </div>
+            </button>
+          </div>
+
+          {/* Group 2: Monthly Exports */}
+          <div className="space-y-2.5">
+            <h3
+              className="font-display text-xs font-extrabold"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              تصدير تقارير الشهر ({monthLabel})
+            </h3>
+
+            <button
+              type="button"
+              onClick={() => {
+                onExportExcel();
+                onClose();
+              }}
+              className="flex w-full items-center gap-3 rounded-2xl border p-3.5 text-right transition-transform active:scale-[0.98]"
+              style={{
+                backgroundColor: 'var(--card-elevated)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text)',
+              }}
+            >
+              <span
+                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl"
+                style={{
+                  backgroundColor: 'var(--present-bg)',
+                  color: 'var(--present)',
+                }}
+              >
+                <FileSpreadsheet className="h-5 w-5" />
+              </span>
+              <div className="min-w-0 flex-1">
+                <div className="font-display text-sm font-bold">
+                  تصدير تقرير إكسل مفصّل (Excel .xlsx)
+                </div>
+                <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                  ورقتا عمل ملونتان وجاهزتان للطباعة الأفقية
+                </div>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                onExportCsv();
+                onClose();
+              }}
+              className="flex w-full items-center gap-3 rounded-2xl border p-3.5 text-right transition-transform active:scale-[0.98]"
+              style={{
+                backgroundColor: 'var(--card-elevated)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text)',
+              }}
+            >
+              <span
+                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl"
+                style={{
+                  backgroundColor: 'var(--secondary-container)',
+                  color: 'var(--secondary)',
+                }}
+              >
+                <Download className="h-5 w-5" />
+              </span>
+              <div className="min-w-0 flex-1">
+                <div className="font-display text-sm font-bold">
+                  تصدير جدول الشهر (CSV)
+                </div>
+                <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                  ملف نصي متوافق مع إكسل بترميز UTF-8 العربي
+                </div>
+              </div>
+            </button>
+          </div>
+
+          {/* Group 3: Backup & Restore (100% Android Compatible) */}
+          <div className="space-y-2.5">
+            <h3
+              className="font-display text-xs font-extrabold"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              النسخ الاحتياطي (متوافق مع تطبيق الأندرويد)
+            </h3>
+
+            <button
+              type="button"
+              onClick={() => {
+                onExportBackup();
+                onClose();
+              }}
+              className="flex w-full items-center gap-3 rounded-2xl border p-3.5 text-right transition-transform active:scale-[0.98]"
+              style={{
+                backgroundColor: 'var(--card-elevated)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text)',
+              }}
+            >
+              <span
+                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl"
+                style={{
+                  backgroundColor: 'var(--primary-container)',
+                  color: 'var(--on-primary-container)',
+                }}
+              >
+                <FileJson className="h-5 w-5" />
+              </span>
+              <div className="min-w-0 flex-1">
+                <div className="font-display text-sm font-bold">
+                  حفظ نسخة احتياطية (JSON)
+                </div>
+                <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                  تنزيل كافة الطلاب وسجلات الحضور بنسخة قابلة للاستعادة
+                </div>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="flex w-full items-center gap-3 rounded-2xl border p-3.5 text-right transition-transform active:scale-[0.98]"
+              style={{
+                backgroundColor: 'var(--card-elevated)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text)',
+              }}
+            >
+              <span
+                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl"
+                style={{
+                  backgroundColor: 'var(--excused-bg)',
+                  color: 'var(--excused)',
+                }}
+              >
+                <HardDriveUpload className="h-5 w-5" />
+              </span>
+              <div className="min-w-0 flex-1">
+                <div className="font-display text-sm font-bold">
+                  استعادة نسخة احتياطية (JSON)
+                </div>
+                <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                  استيراد ملف نسخة احتياطية من الأندرويد أو الويب
+                </div>
+              </div>
+            </button>
+
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".json,application/json"
+              className="hidden"
+              onChange={handleFileChange}
+            />
+          </div>
+
+          {/* Group 4: In-App PWA Install */}
+          {!isInstalled && (isInstallable || isIOS) && (
+            <div className="space-y-2.5">
+              <h3
+                className="font-display text-xs font-extrabold"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                تثبيت التطبيق على الجهاز
+              </h3>
+
+              {isInstallable ? (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await install();
+                    onClose();
+                  }}
+                  className="flex w-full items-center gap-3 rounded-2xl border p-3.5 text-right transition-transform active:scale-[0.98]"
+                  style={{
+                    backgroundColor: 'var(--primary-container)',
+                    borderColor: 'var(--primary)',
+                    color: 'var(--on-primary-container)',
+                  }}
+                >
+                  <span
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl"
+                    style={{ backgroundColor: 'var(--primary)', color: 'var(--bg)' }}
+                  >
+                    <Smartphone className="h-5 w-5" />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="font-display text-sm font-extrabold">
+                      تثبيت «رجال الفجر» كتطبيق مستقل
+                    </div>
+                    <div className="text-xs opacity-85">
+                      يعمل بدون إنترنت وبوصول فوري من الشاشة الرئيسية
+                    </div>
+                  </div>
+                </button>
+              ) : (
+                <div
+                  className="rounded-2xl border p-4 text-right"
+                  style={{
+                    backgroundColor: 'var(--card-elevated)',
+                    borderColor: 'var(--border-subtle)',
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => setShowIOSGuide((v) => !v)}
+                    className="flex w-full items-center justify-between gap-2"
+                  >
+                    <span className="font-display flex items-center gap-2 text-sm font-bold">
+                      <Smartphone className="h-4 w-4" style={{ color: 'var(--gold)' }} />
+                      <span>طريقة التثبيت على آيفون / آيباد</span>
+                    </span>
+                    <span className="text-xs" style={{ color: 'var(--secondary)' }}>
+                      {showIOSGuide ? 'إخفاء' : 'عرض الخطوات'}
+                    </span>
+                  </button>
+                  {showIOSGuide && (
+                    <ol
+                      className="mt-3 list-decimal space-y-1.5 pr-5 text-xs leading-relaxed"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      <li>اضغط على زر «مشاركة» (Share) في شريط متصفح Safari السفلي.</li>
+                      <li>اختر «إضافة إلى الشاشة الرئيسية» (Add to Home Screen).</li>
+                      <li>اضغط «إضافة» ليعمل التطبيق بشكل مستقل وبدون إنترنت.</li>
+                    </ol>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

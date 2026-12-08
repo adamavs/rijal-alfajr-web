@@ -1,0 +1,149 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* ============================================================================
+   Rijal Al-Fajr Design Tokens — Exact Light (Fajr Morning) & Dark (Fajr Navy)
+   ============================================================================ */
+:root {
+  --bg: #F3F7FC;
+  --surface: #FFFFFF;
+  --card-elevated: #E9F1FA;
+  --border: #C2D4E8;
+  --border-subtle: #DCE7F3;
+
+  --primary: #102A52;
+  --primary-container: #D7E5FA;
+  --on-primary-container: #102A52;
+
+  --secondary: #1B76B3;
+  --secondary-container: #D6EEFF;
+
+  --gold: #B77B0C;
+  --gold-bright: #F5C249;
+  --gold-container: #FEF0C7;
+  --on-gold-container: #452C00;
+
+  --text: #0D1B2E;
+  --text-muted: #4B607C;
+
+  --banner-from: #0F264A;
+  --banner-via: #1D4978;
+  --banner-to: #3474A8;
+
+  --present: #15803D;
+  --present-bg: #DCFCE7;
+  --absent: #DC2626;
+  --absent-bg: #FEE2E2;
+  --excused: #B45309;
+  --excused-bg: #FEF3C7;
+
+  --medal-gold: #F5B935;
+  --medal-silver: #B8C7D9;
+  --medal-bronze: #D98A4E;
+
+  color-scheme: light;
+}
+
+.dark {
+  --bg: #071020;
+  --surface: #0D1B31;
+  --card-elevated: #142642;
+  --border: #2B456E;
+  --border-subtle: #1D3354;
+
+  --primary: #F5C249;
+  --primary-container: #35280D;
+  --on-primary-container: #FFE199;
+
+  --secondary: #63BCEB;
+  --secondary-container: #113552;
+
+  --gold: #F5C249;
+  --gold-bright: #F5C249;
+  --gold-container: #35280D;
+  --on-gold-container: #FFE199;
+
+  --text: #F1F5FB;
+  --text-muted: #A9BBD4;
+
+  --banner-from: #0B1C38;
+  --banner-via: #14355E;
+  --banner-to: #2A4866;
+
+  --present: #34D399;
+  --present-bg: #0E3829;
+  --absent: #F87171;
+  --absent-bg: #441920;
+  --excused: #FBBF24;
+  --excused-bg: #402E0E;
+
+  color-scheme: dark;
+}
+
+@layer base {
+  html {
+    font-family: 'Tajawal', 'Cairo', system-ui, -apple-system, sans-serif;
+    background-color: var(--bg);
+    color: var(--text);
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100dvh;
+    background-color: var(--bg);
+    color: var(--text);
+    overflow-x: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  h1, h2, h3, h4, button, th {
+    font-family: 'Cairo', 'Tajawal', system-ui, sans-serif;
+  }
+}
+
+.font-display {
+  font-family: 'Cairo', 'Tajawal', system-ui, sans-serif;
+}
+
+.font-body {
+  font-family: 'Tajawal', 'Cairo', system-ui, sans-serif;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.fajr-banner-gradient {
+  background: linear-gradient(135deg, var(--banner-from) 0%, var(--banner-via) 55%, var(--banner-to) 100%);
+}
+
+/* Custom subtle scrollbars for wide monthly attendance table */
+.fajr-scroll::-webkit-scrollbar {
+  height: 8px;
+  width: 8px;
+}
+
+.fajr-scroll::-webkit-scrollbar-track {
+  background: var(--surface);
+}
+
+.fajr-scroll::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 9999px;
+}
+
+.fajr-scroll::-webkit-scrollbar-thumb:hover {
+  background: var(--secondary);
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

@@ -1,0 +1,45 @@
+export const AttendanceStatus = {
+  EMPTY: 0,
+  PRESENT: 1,
+  ABSENT: 2,
+  EXCUSED: 3,
+} as const;
+
+export type AttendanceStatusValue = 0 | 1 | 2 | 3;
+export type RecordedStatusValue = 1 | 2 | 3;
+
+export interface Student {
+  id: number;
+  name: string;
+  phone: string;
+  note: string;
+  createdAt: number;
+}
+
+export interface AttendanceRecord {
+  studentId: number;
+  dateKey: string; // Gregorian "YYYY-MM-DD"
+  status: RecordedStatusValue;
+}
+
+export interface BackupPayload {
+  app: 'rijal_al_fajr';
+  version: 1;
+  exportedAt: number;
+  students: Student[];
+  attendance: AttendanceRecord[];
+}
+
+export interface StudentMonthStats {
+  student: Student;
+  present: number;
+  absent: number;
+  excused: number;
+  recorded: number;
+  commitment: number; // 0..100 integer
+  currentStreak: number;
+  bestStreak: number;
+}
+
+export type ActiveTab = 'today' | 'month' | 'heroes' | 'students';
+export type ThemeMode = 'dark' | 'light';

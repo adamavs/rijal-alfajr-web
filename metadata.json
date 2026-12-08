@@ -1,0 +1,6 @@
+{
+  "name": "رجال الفجر",
+  "description": "تطبيق متكامل لتسجيل ومتابعة حضور وغياب الطلاب في صلاة الفجر",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
