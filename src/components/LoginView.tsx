@@ -1,13 +1,16 @@
 import React, { useState } from 'react';
 import { signInWithEmailAndPassword } from 'firebase/auth';
-import { Eye, EyeOff, Loader2, Lock, Mail, Moon, Sun } from 'lucide-react';
+import { AlertTriangle, Eye, EyeOff, Loader2, Lock, Mail, Moon, Sun } from 'lucide-react';
 import { auth } from '../firebase';
 import { ThemeMode } from '../types';
+import { markFreshLoginFlag } from '../utils/deviceInfo';
 import { FajrCrescentIcon } from './FajrCrescentIcon';
 
 interface LoginViewProps {
   theme: ThemeMode;
   onToggleTheme: () => void;
+  forcedLogoutNotice?: string | null;
+  onClearNotice?: () => void;
 }
 
 function mapFirebaseAuthError(code: string): string {
@@ -29,7 +32,12 @@ function mapFirebaseAuthError(code: string): string {
   }
 }
 
-export const LoginView: React.FC<LoginViewProps> = ({ theme, onToggleTheme }) => {
+export const LoginView: React.FC<LoginViewProps> = ({
+  theme,
+  onToggleTheme,
+  forcedLogoutNotice,
+  onClearNotice,
+}) => {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -45,8 +53,10 @@ export const LoginView: React.FC<LoginViewProps> = ({ theme, onToggleTheme }) =>
     }
 
     setError('');
+    onClearNotice?.();
     setIsSubmitting(true);
     try {
+      markFreshLoginFlag();
       await signInWithEmailAndPassword(auth, trimmedEmail, password);
     } catch (err) {
       const code =
@@ -123,6 +133,21 @@ export const LoginView: React.FC<LoginViewProps> = ({ theme, onToggleTheme }) =>
 
         {/* Login Form */}
         <form onSubmit={handleSubmit} className="space-y-4 p-6 sm:p-7">
+          {forcedLogoutNotice && (
+            <div
+              role="alert"
+              className="flex items-start gap-2.5 rounded-xl border px-3.5 py-3 text-xs font-bold leading-relaxed"
+              style={{
+                backgroundColor: 'var(--excused-bg)',
+                borderColor: 'var(--excused)',
+                color: 'var(--excused)',
+              }}
+            >
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>{forcedLogoutNotice}</span>
+            </div>
+          )}
+
           <div>
             <label
               htmlFor="login-email"

@@ -55,10 +55,24 @@ export interface MosqueDoc {
   lastSyncAt: number;
 }
 
+export interface DeviceDoc {
+  deviceId: string;
+  deviceName: string;
+  os: string;
+  browser: string;
+  isPwa: boolean;
+  screen: string;
+  status: 'active' | 'logged_out';
+  firstLoginAt: number;
+  lastActiveAt: number;
+  forceLogout: boolean;
+}
+
 export interface MosqueAggregate {
   mosque: MosqueDoc;
   students: Student[];
   attendance: AttendanceRecord[];
+  devices: DeviceDoc[];
 }
 
 export interface CachedSession {

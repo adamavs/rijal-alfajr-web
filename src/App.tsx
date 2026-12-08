@@ -8,6 +8,7 @@ import {
   AttendanceStatus,
   AttendanceStatusValue,
   CachedSession,
+  DeviceDoc,
   MosqueAggregate,
   MosqueDoc,
   Student,
@@ -35,20 +36,33 @@ import {
 } from './utils/reports';
 import { exportAllMosquesExcel, exportMonthlyExcel } from './utils/excelExport';
 import {
+  deleteDeviceRecordInFirestore,
   deleteMosqueCompletely,
   deleteStudentFromFirestore,
+  forceLogoutDeviceInFirestore,
   importBackupToMosqueFirestore,
   loadCachedSession,
   loadMosqueLocalCache,
   markAllPresentInFirestore,
+  markMosqueDeviceLoggedOut,
+  registerOrUpdateMosqueDevice,
   saveCachedSession,
   saveMosqueLocalCache,
   setAttendanceStatusInFirestore,
   subscribeAllMosques,
   subscribeMosqueBySupervisorEmail,
   subscribeMosqueData,
+  subscribeMosqueDevices,
+  subscribeSingleDevice,
   upsertStudentInFirestore,
 } from './services/firestoreService';
+import {
+  collectDeviceInfo,
+  consumeFreshLoginFlag,
+  getOrCreateDeviceId,
+  loadForcedLogoutMessage,
+  saveForcedLogoutMessage,
+} from './utils/deviceInfo';
 import { useOnlineStatus } from './hooks/usePWAInstall';
 import { TopBar } from './components/TopBar';
 import { NavigationBar } from './components/NavigationBar';
@@ -64,6 +78,7 @@ import { LoginView } from './components/LoginView';
 import { SuperAdminDashboard } from './components/SuperAdminDashboard';
 import { AddMosqueModal } from './components/AddMosqueModal';
 import { EditMosqueModal } from './components/EditMosqueModal';
+import { MosqueDevicesModal } from './components/MosqueDevicesModal';
 
 function getInitialMosqueFromSession(session: CachedSession | null): MosqueDoc | null {
   if (!session?.mosqueId) return null;
@@ -82,6 +97,9 @@ export default function App() {
   const [session, setSession] = useState<CachedSession | null>(initialSession);
   const [authResolved, setAuthResolved] = useState<boolean>(() => Boolean(initialSession));
   const [unassignedSupervisorEmail, setUnassignedSupervisorEmail] = useState<string | null>(null);
+  const [forcedLogoutNotice, setForcedLogoutNotice] = useState<string | null>(() =>
+    loadForcedLogoutMessage()
+  );
 
   // Active mosque (for supervisors: their mosque; for super admin: selected mosque or null for dashboard)
   const [activeMosque, setActiveMosque] = useState<MosqueDoc | null>(() =>
@@ -102,10 +120,12 @@ export default function App() {
   // Super Admin aggregated data across all mosques
   const [allMosques, setAllMosques] = useState<MosqueDoc[]>([]);
   const [mosqueDataMap, setMosqueDataMap] = useState<Record<string, AppDataState>>({});
+  const [mosqueDevicesMap, setMosqueDevicesMap] = useState<Record<string, DeviceDoc[]>>({});
   const [isAddMosqueOpen, setIsAddMosqueOpen] = useState(false);
   const [editingMosque, setEditingMosque] = useState<MosqueDoc | null>(null);
   const [deletingMosque, setDeletingMosque] = useState<MosqueDoc | null>(null);
   const [isDeletingMosque, setIsDeletingMosque] = useState(false);
+  const [viewingDevicesMosqueId, setViewingDevicesMosqueId] = useState<string | null>(null);
   const [isExportingAllExcel, setIsExportingAllExcel] = useState(false);
 
   // Connectivity & Firestore pending writes telemetry
@@ -335,6 +355,65 @@ export default function App() {
   }, [activeMosque?.id, setPendingFlag]);
 
   // =========================================================================
+  // Supervisor Device Tracking & Remote Force-Logout Listener
+  // (Strictly excludes Super Admin dkstrmoh@gmail.com)
+  // =========================================================================
+  useEffect(() => {
+    const mosqueId = activeMosque?.id;
+    const isSupervisorSession =
+      session?.role === 'supervisor' &&
+      session.email.trim().toLowerCase() !== SUPER_ADMIN_EMAIL;
+
+    if (!mosqueId || !isSupervisorSession) return;
+
+    const deviceId = getOrCreateDeviceId();
+    const isFreshLogin = consumeFreshLoginFlag();
+    let cancelled = false;
+    let kicked = false;
+
+    const syncDeviceRecord = async (fresh: boolean) => {
+      const info = await collectDeviceInfo();
+      if (cancelled || kicked) return;
+      await registerOrUpdateMosqueDevice(mosqueId, info, fresh);
+    };
+
+    // Register/update device on open or login
+    syncDeviceRecord(isFreshLogin);
+
+    // Refresh lastActiveAt when connection returns (without clearing forceLogout)
+    const handleBackOnline = () => {
+      syncDeviceRecord(false);
+    };
+    window.addEventListener('online', handleBackOnline);
+
+    // Watch this device's Firestore document for remote forceLogout === true
+    const unsubDevice = subscribeSingleDevice(mosqueId, deviceId, (deviceDoc) => {
+      if (cancelled || kicked) return;
+      if (deviceDoc?.forceLogout === true) {
+        kicked = true;
+        const kickMsg = 'تم إنهاء الجلسة من قِبل المشرف العام';
+        saveForcedLogoutMessage(kickMsg);
+        setForcedLogoutNotice(kickMsg);
+
+        markMosqueDeviceLoggedOut(mosqueId, deviceId).finally(() => {
+          saveCachedSession(null);
+          signOut(auth).catch(() => {});
+          setSession(null);
+          setActiveMosque(null);
+          setData({ students: [], attendance: [] });
+          setUnassignedSupervisorEmail(null);
+        });
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener('online', handleBackOnline);
+      unsubDevice();
+    };
+  }, [activeMosque?.id, session?.role, session?.email]);
+
+  // =========================================================================
   // Super Admin: Subscribe to All Mosques + Subcollections for Dashboard
   // =========================================================================
   const isSuperAdmin = session?.role === 'super_admin';
@@ -356,7 +435,7 @@ export default function App() {
     };
   }, [isSuperAdmin, setPendingFlag]);
 
-  // Subscribe to each mosque's students & attendance when Super Admin is on dashboard
+  // Subscribe to each mosque's students, attendance & devices when Super Admin is signed in
   const mosqueUnsubsRef = useRef<Map<string, () => void>>(new Map());
 
   useEffect(() => {
@@ -384,7 +463,7 @@ export default function App() {
       const cached = loadMosqueLocalCache(mosque.id);
       setMosqueDataMap((prev) => (prev[mosque.id] ? prev : { ...prev, [mosque.id]: cached }));
 
-      const unsub = subscribeMosqueData(
+      const unsubData = subscribeMosqueData(
         mosque.id,
         (students, pending) => {
           setPendingFlag(`m_stu_${mosque.id}`, pending);
@@ -407,7 +486,19 @@ export default function App() {
         () => {}
       );
 
-      mosqueUnsubsRef.current.set(mosque.id, unsub);
+      const unsubDevices = subscribeMosqueDevices(
+        mosque.id,
+        (devices, pending) => {
+          setPendingFlag(`m_dev_${mosque.id}`, pending);
+          setMosqueDevicesMap((prev) => ({ ...prev, [mosque.id]: devices }));
+        },
+        () => {}
+      );
+
+      mosqueUnsubsRef.current.set(mosque.id, () => {
+        unsubData();
+        unsubDevices();
+      });
     }
   }, [isSuperAdmin, allMosques, setPendingFlag]);
 
@@ -422,13 +513,20 @@ export default function App() {
   const mosqueAggregates = useMemo<MosqueAggregate[]>(() => {
     return allMosques.map((mosque) => {
       const mData = mosqueDataMap[mosque.id] ?? { students: [], attendance: [] };
+      const devices = mosqueDevicesMap[mosque.id] ?? [];
       return {
         mosque,
         students: mData.students,
         attendance: mData.attendance,
+        devices,
       };
     });
-  }, [allMosques, mosqueDataMap]);
+  }, [allMosques, mosqueDataMap, mosqueDevicesMap]);
+
+  const viewingDevicesAggregate = useMemo(() => {
+    if (!viewingDevicesMosqueId) return null;
+    return mosqueAggregates.find((a) => a.mosque.id === viewingDevicesMosqueId) ?? null;
+  }, [viewingDevicesMosqueId, mosqueAggregates]);
 
   // =========================================================================
   // Derived Active Mosque Metrics
@@ -490,6 +588,17 @@ export default function App() {
 
   const handleSignOut = useCallback(async () => {
     try {
+      // Mark supervisor's device as logged_out before signing out (excludes Super Admin)
+      if (
+        session?.role === 'supervisor' &&
+        session.email.trim().toLowerCase() !== SUPER_ADMIN_EMAIL &&
+        activeMosqueRef.current?.id
+      ) {
+        await markMosqueDeviceLoggedOut(activeMosqueRef.current.id, getOrCreateDeviceId());
+      }
+
+      saveForcedLogoutMessage(null);
+      setForcedLogoutNotice(null);
       saveCachedSession(null);
       await signOut(auth);
       setSession(null);
@@ -499,7 +608,34 @@ export default function App() {
     } catch {
       showToast('حدث خطأ أثناء تسجيل الخروج.', 'error');
     }
-  }, [showToast]);
+  }, [session?.role, session?.email, showToast]);
+
+  const handleForceLogoutDevice = useCallback(
+    async (mosqueId: string, device: DeviceDoc) => {
+      try {
+        await forceLogoutDeviceInFirestore(mosqueId, device.deviceId);
+        showToast(
+          `تم إرسال أمر إنهاء الجلسة للجهاز «${device.deviceName}».`,
+          'info'
+        );
+      } catch {
+        showToast('تعذّر إرسال أمر إنهاء الجلسة، يرجى المحاولة مرة أخرى.', 'error');
+      }
+    },
+    [showToast]
+  );
+
+  const handleDeleteDeviceRecord = useCallback(
+    async (mosqueId: string, device: DeviceDoc) => {
+      try {
+        await deleteDeviceRecordInFirestore(mosqueId, device.deviceId);
+        showToast(`تم حذف سجل الجهاز «${device.deviceName}» من القائمة.`, 'info');
+      } catch {
+        showToast('تعذّر حذف سجل الجهاز.', 'error');
+      }
+    },
+    [showToast]
+  );
 
   const handleCopyMosqueCredentials = useCallback(
     async (mosque: MosqueDoc) => {
@@ -869,6 +1005,11 @@ export default function App() {
       <LoginView
         theme={theme}
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+        forcedLogoutNotice={forcedLogoutNotice}
+        onClearNotice={() => {
+          saveForcedLogoutMessage(null);
+          setForcedLogoutNotice(null);
+        }}
       />
     );
   }
@@ -966,6 +1107,7 @@ export default function App() {
             onEditMosque={(m) => setEditingMosque(m)}
             onDeleteMosque={(m) => setDeletingMosque(m)}
             onCopyMosqueCredentials={handleCopyMosqueCredentials}
+            onOpenMosqueDevices={(m) => setViewingDevicesMosqueId(m.id)}
             onExportAllExcel={handleExportAllMosquesExcel}
             isExportingExcel={isExportingAllExcel}
           />
@@ -989,12 +1131,20 @@ export default function App() {
           }}
         />
 
+        <MosqueDevicesModal
+          mosque={viewingDevicesAggregate?.mosque ?? null}
+          devices={viewingDevicesAggregate?.devices ?? []}
+          onClose={() => setViewingDevicesMosqueId(null)}
+          onForceLogout={handleForceLogoutDevice}
+          onDeleteDevice={handleDeleteDeviceRecord}
+        />
+
         <ConfirmDialog
           isOpen={Boolean(deletingMosque)}
           title="تأكيد حذف المسجد نهائياً"
           message={
             deletingMosque
-              ? `تحذير: حذف «${deletingMosque.name}» سيزيل المسجد وجميع طلابه وسجلات الحضور الخاصة به نهائياً ولا يمكن التراجع عن هذا الإجراء.`
+              ? `تحذير: حذف «${deletingMosque.name}» سيزيل المسجد وجميع طلابه وسجلات الحضور والأجهزة الخاصة به نهائياً ولا يمكن التراجع عن هذا الإجراء.`
               : ''
           }
           confirmLabel="تأكيد الحذف النهائي"

@@ -14,6 +14,7 @@ import {
   Pencil,
   Plus,
   Search,
+  Smartphone,
   Trash2,
   Users,
 } from 'lucide-react';
@@ -34,6 +35,7 @@ interface SuperAdminDashboardProps {
   onEditMosque: (mosque: MosqueDoc) => void;
   onDeleteMosque: (mosque: MosqueDoc) => void;
   onCopyMosqueCredentials: (mosque: MosqueDoc) => void;
+  onOpenMosqueDevices: (mosque: MosqueDoc) => void;
   onExportAllExcel: () => void;
   isExportingExcel: boolean;
 }
@@ -78,6 +80,7 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
   onEditMosque,
   onDeleteMosque,
   onCopyMosqueCredentials,
+  onOpenMosqueDevices,
   onExportAllExcel,
   isExportingExcel,
 }) => {
@@ -119,6 +122,8 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
       const todayPercent =
         totalStudents > 0 ? Math.floor((presentToday * 100) / totalStudents) : 0;
 
+      const activeDevicesCount = agg.devices.filter((d) => d.status === 'active').length;
+
       return {
         mosque: agg.mosque,
         totalStudents,
@@ -129,6 +134,8 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
         monthExcused,
         monthRecorded,
         commitment,
+        activeDevicesCount,
+        totalDevicesCount: agg.devices.length,
       };
     });
   }, [aggregates, todayKey, monthPrefix]);
@@ -561,16 +568,43 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                     </div>
                   </div>
 
-                  {/* Last Sync Timestamp */}
-                  <div
-                    className="flex items-center gap-1.5 text-xs"
-                    style={{ color: 'var(--text-muted)' }}
-                  >
-                    <Clock className="h-3.5 w-3.5 shrink-0" />
-                    <span>آخر مزامنة:</span>
-                    <span className="font-display tabular-nums font-semibold">
-                      {formatSyncTimestamp(mosque.lastSyncAt)}
-                    </span>
+                  {/* Last Sync Timestamp + Live Active Devices Badge */}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div
+                      className="flex items-center gap-1.5 text-xs"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      <Clock className="h-3.5 w-3.5 shrink-0" />
+                      <span>آخر مزامنة:</span>
+                      <span className="font-display tabular-nums font-semibold">
+                        {formatSyncTimestamp(mosque.lastSyncAt)}
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => onOpenMosqueDevices(mosque)}
+                      className="font-display inline-flex h-8 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-bold transition-transform active:scale-95 whitespace-nowrap"
+                      style={
+                        item.activeDevicesCount > 0
+                          ? {
+                              backgroundColor: 'var(--present-bg)',
+                              borderColor: 'var(--present)',
+                              color: 'var(--present)',
+                            }
+                          : {
+                              backgroundColor: 'var(--card-elevated)',
+                              borderColor: 'var(--border-subtle)',
+                              color: 'var(--text-muted)',
+                            }
+                      }
+                      title="عرض وإدارة الأجهزة المتصلة لهذا المسجد"
+                    >
+                      <Smartphone className="h-3.5 w-3.5 shrink-0" />
+                      <span className="tabular-nums">
+                        الأجهزة المتصلة: {item.activeDevicesCount}
+                      </span>
+                    </button>
                   </div>
                 </div>
 

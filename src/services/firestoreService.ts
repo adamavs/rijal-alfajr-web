@@ -4,6 +4,7 @@ import {
   deleteDoc,
   deleteField,
   doc,
+  getDoc,
   getDocs,
   onSnapshot,
   query,
@@ -21,11 +22,13 @@ import {
   AttendanceStatus,
   AttendanceStatusValue,
   CachedSession,
+  DeviceDoc,
   MosqueDoc,
   RecordedStatusValue,
   Student,
 } from '../types';
 import { isValidDateKey } from '../utils/dates';
+import { CollectedDeviceInfo, getLocalFirstLoginAt } from '../utils/deviceInfo';
 import { AppDataState } from '../utils/storage';
 
 const SESSION_STORAGE_KEY = 'rijal_al_fajr_session_v1';
@@ -172,6 +175,32 @@ export function parseAttendanceSnapshot(snap: QuerySnapshot<DocumentData>): Atte
     }
   }
   return records;
+}
+
+export function parseDeviceDoc(id: string, raw: DocumentData): DeviceDoc {
+  const now = Date.now();
+  return {
+    deviceId: typeof raw.deviceId === 'string' && raw.deviceId ? raw.deviceId : id,
+    deviceName:
+      typeof raw.deviceName === 'string' && raw.deviceName.trim()
+        ? raw.deviceName.trim()
+        : 'جهاز غير معروف',
+    os: typeof raw.os === 'string' && raw.os.trim() ? raw.os.trim() : 'غير محدد',
+    browser:
+      typeof raw.browser === 'string' && raw.browser.trim() ? raw.browser.trim() : 'متصفح',
+    isPwa: Boolean(raw.isPwa),
+    screen: typeof raw.screen === 'string' && raw.screen.trim() ? raw.screen.trim() : '—',
+    status: raw.status === 'logged_out' ? 'logged_out' : 'active',
+    firstLoginAt: toEpochMillis(raw.firstLoginAt, now),
+    lastActiveAt: toEpochMillis(raw.lastActiveAt, now),
+    forceLogout: Boolean(raw.forceLogout),
+  };
+}
+
+export function parseDevicesSnapshot(snap: QuerySnapshot<DocumentData>): DeviceDoc[] {
+  const devices = snap.docs.map((d) => parseDeviceDoc(d.id, d.data()));
+  devices.sort((a, b) => b.lastActiveAt - a.lastActiveAt);
+  return devices;
 }
 
 // ============================================================================
@@ -321,15 +350,18 @@ export async function updateMosqueDocument(
 export async function deleteMosqueCompletely(mosqueId: string): Promise<void> {
   const studentsCol = collection(db, 'mosques', mosqueId, 'students');
   const attendanceCol = collection(db, 'mosques', mosqueId, 'attendance');
+  const devicesCol = collection(db, 'mosques', mosqueId, 'devices');
 
-  const [studentsSnap, attendanceSnap] = await Promise.all([
+  const [studentsSnap, attendanceSnap, devicesSnap] = await Promise.all([
     getDocs(studentsCol),
     getDocs(attendanceCol),
+    getDocs(devicesCol),
   ]);
 
   const refsToDelete = [
     ...studentsSnap.docs.map((d) => d.ref),
     ...attendanceSnap.docs.map((d) => d.ref),
+    ...devicesSnap.docs.map((d) => d.ref),
     doc(db, 'mosques', mosqueId),
   ];
 
@@ -352,6 +384,148 @@ export async function deleteMosqueCompletely(mosqueId: string): Promise<void> {
     localStorage.removeItem(`${MOSQUE_CACHE_PREFIX}${mosqueId}`);
   } catch {
     // ignore storage errors
+  }
+}
+
+// ============================================================================
+// Device Tracking & Remote Session Control (mosques/{mosqueId}/devices/{deviceId})
+// ============================================================================
+
+export async function registerOrUpdateMosqueDevice(
+  mosqueId: string,
+  info: CollectedDeviceInfo,
+  isFreshLogin: boolean
+): Promise<void> {
+  const deviceRef = doc(db, 'mosques', mosqueId, 'devices', info.deviceId);
+  const now = Date.now();
+  let firstLoginAt = getLocalFirstLoginAt(mosqueId);
+  let docExists = false;
+
+  try {
+    const existingSnap = await getDoc(deviceRef);
+    if (existingSnap.exists()) {
+      docExists = true;
+      const existingData = existingSnap.data();
+      if (typeof existingData.firstLoginAt === 'number' && existingData.firstLoginAt > 0) {
+        firstLoginAt = existingData.firstLoginAt;
+      }
+      // If a remote kick is already pending and this is NOT a brand new login, do not overwrite it!
+      if (!isFreshLogin && existingData.forceLogout === true) {
+        return;
+      }
+    }
+  } catch {
+    // Offline or unreadable cache — proceed with optimistic merge
+  }
+
+  const payload: Record<string, unknown> = {
+    deviceId: info.deviceId,
+    deviceName: info.deviceName,
+    os: info.os,
+    browser: info.browser,
+    isPwa: info.isPwa,
+    screen: info.screen,
+    status: 'active',
+    lastActiveAt: now,
+  };
+
+  if (!docExists || isFreshLogin) {
+    payload.firstLoginAt = firstLoginAt;
+    payload.forceLogout = false;
+  }
+
+  const writePromise = setDoc(deviceRef, payload, { merge: true });
+  writePromise.catch(() => {});
+}
+
+export async function markMosqueDeviceLoggedOut(
+  mosqueId: string,
+  deviceId: string
+): Promise<void> {
+  const deviceRef = doc(db, 'mosques', mosqueId, 'devices', deviceId);
+  const writePromise = setDoc(
+    deviceRef,
+    {
+      status: 'logged_out',
+      lastActiveAt: Date.now(),
+    },
+    { merge: true }
+  );
+
+  if (typeof navigator === 'undefined' || navigator.onLine) {
+    await Promise.race([
+      writePromise.catch(() => {}),
+      new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+    ]);
+  } else {
+    writePromise.catch(() => {});
+  }
+}
+
+export function subscribeSingleDevice(
+  mosqueId: string,
+  deviceId: string,
+  onDevice: (device: DeviceDoc | null) => void
+): Unsubscribe {
+  const deviceRef = doc(db, 'mosques', mosqueId, 'devices', deviceId);
+  return onSnapshot(
+    deviceRef,
+    { includeMetadataChanges: true },
+    (snap) => {
+      if (!snap.exists()) {
+        onDevice(null);
+      } else {
+        onDevice(parseDeviceDoc(snap.id, snap.data()));
+      }
+    },
+    () => {}
+  );
+}
+
+export function subscribeMosqueDevices(
+  mosqueId: string,
+  onDevices: (devices: DeviceDoc[], hasPendingWrites: boolean) => void,
+  onError: (err: Error) => void
+): Unsubscribe {
+  return onSnapshot(
+    collection(db, 'mosques', mosqueId, 'devices'),
+    { includeMetadataChanges: true },
+    (snap) => {
+      onDevices(parseDevicesSnapshot(snap), snap.metadata.hasPendingWrites);
+    },
+    (error) => onError(error)
+  );
+}
+
+export async function forceLogoutDeviceInFirestore(
+  mosqueId: string,
+  deviceId: string
+): Promise<void> {
+  const deviceRef = doc(db, 'mosques', mosqueId, 'devices', deviceId);
+  const writePromise = setDoc(
+    deviceRef,
+    {
+      forceLogout: true,
+    },
+    { merge: true }
+  );
+  if (typeof navigator === 'undefined' || navigator.onLine) {
+    await writePromise;
+  } else {
+    writePromise.catch(() => {});
+  }
+}
+
+export async function deleteDeviceRecordInFirestore(
+  mosqueId: string,
+  deviceId: string
+): Promise<void> {
+  const deviceRef = doc(db, 'mosques', mosqueId, 'devices', deviceId);
+  const delPromise = deleteDoc(deviceRef);
+  if (typeof navigator === 'undefined' || navigator.onLine) {
+    await delPromise;
+  } else {
+    delPromise.catch(() => {});
   }
 }
 
