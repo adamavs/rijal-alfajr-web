@@ -1347,6 +1347,7 @@ export default function App() {
               students={data.students}
               attendanceIndex={attendanceIndex}
               todayReferenceDate={todayDate}
+              onDeleteStudent={setDeletingStudent}
             />
           )}
 

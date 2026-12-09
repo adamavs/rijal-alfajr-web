@@ -1,5 +1,5 @@
 import React, { useMemo } from 'react';
-import { Award, Flame, Medal, Trophy } from 'lucide-react';
+import { Award, Flame, Medal, Trash2, Trophy } from 'lucide-react';
 import { Student } from '../types';
 import { getArabicFirstLetter, getRankedAllTimeStats } from '../utils/stats';
 
@@ -7,6 +7,7 @@ interface LeaderboardViewProps {
   students: Student[];
   attendanceIndex: Map<number, Map<string, 1 | 2 | 3>>;
   todayReferenceDate: Date;
+  onDeleteStudent: (student: Student) => void;
 }
 
 const PODIUM_STYLES = [
@@ -34,6 +35,7 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
   students,
   attendanceIndex,
   todayReferenceDate,
+  onDeleteStudent,
 }) => {
   const ranked = useMemo(
     () => getRankedAllTimeStats(students, attendanceIndex, todayReferenceDate),
@@ -146,8 +148,8 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
                       borderColor: medal.border,
                     }}
                   >
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="flex items-center gap-3 min-w-0">
+                    <div className="flex items-start justify-between gap-2.5">
+                      <div className="flex min-w-0 items-center gap-3">
                         <div
                           className="font-display flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl text-lg font-extrabold"
                           style={{
@@ -175,11 +177,31 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
                         </div>
                       </div>
 
-                      <div
-                        className="font-display tabular-nums text-2xl font-extrabold shrink-0"
-                        style={{ color: medal.color }}
-                      >
-                        {item.commitment}%
+                      <div className="flex shrink-0 items-center gap-2">
+                        <div
+                          className="font-display tabular-nums text-xl font-extrabold sm:text-2xl"
+                          style={{ color: medal.color }}
+                        >
+                          {item.commitment}%
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onDeleteStudent(item.student);
+                          }}
+                          title="حذف الطالب"
+                          aria-label={`حذف ${item.student.name}`}
+                          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border transition-colors active:scale-95"
+                          style={{
+                            backgroundColor: 'var(--absent-bg)',
+                            borderColor: 'transparent',
+                            color: 'var(--absent)',
+                          }}
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
                       </div>
                     </div>
 
@@ -349,6 +371,23 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
                           <span>أطول سلسلة: {item.bestStreak} يوم</span>
                         </div>
                       </div>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDeleteStudent(item.student);
+                        }}
+                        title="حذف الطالب"
+                        aria-label={`حذف ${item.student.name}`}
+                        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border transition-colors active:scale-95"
+                        style={{
+                          backgroundColor: 'var(--absent-bg)',
+                          borderColor: 'transparent',
+                          color: 'var(--absent)',
+                        }}
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
                     </div>
                   </div>
                 );
