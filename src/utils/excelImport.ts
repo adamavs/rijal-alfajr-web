@@ -468,13 +468,69 @@ function extractDateHeader(
   return null;
 }
 
-// Pattern 4: Pure integer 1..31 after the Name column
+// Pattern 4: Pure integer 1..31 (excluding serial columns before nameCol when nameCol is known)
 function extractPureDayInteger(rawText: string): number | null {
   const norm = normalizeText(rawText);
   if (!/^\d{1,2}$/.test(norm)) return null;
   const n = Number.parseInt(norm, 10);
   if (!Number.isFinite(n) || n < 1 || n > 31) return null;
   return n;
+}
+
+/**
+ * Extracts sequential day-number columns (e.g. 1..20, 1..31, or month rollover 29, 30, 1, 2)
+ * while rejecting data rows full of repeated '1's or isolated serial numbers.
+ */
+function extractSequentialNumericDayCols(
+  row: GridCell[],
+  startCol: number
+): DiscoveredDayCol[] {
+  const candidates: Array<{ col: number; val: number }> = [];
+  for (let c = Math.max(0, startCol); c < row.length; c++) {
+    const n = extractPureDayInteger(row[c].text);
+    if (n !== null) {
+      candidates.push({ col: c, val: n });
+    }
+  }
+  if (candidates.length < 2) return [];
+
+  // Split into contiguous/near-contiguous sequential runs (handles a stray serial "1" before a blank name column)
+  const runs: Array<Array<{ col: number; val: number }>> = [];
+  let currentRun: Array<{ col: number; val: number }> = [candidates[0]];
+
+  for (let i = 1; i < candidates.length; i++) {
+    const prev = currentRun[currentRun.length - 1];
+    const curr = candidates[i];
+    const isStepForward =
+      curr.val === prev.val + 1 ||
+      (prev.val >= 28 && prev.val <= 31 && curr.val === 1) ||
+      (curr.val > prev.val && curr.val <= prev.val + 3 && curr.col - prev.col <= 2);
+
+    if (isStepForward) {
+      currentRun.push(curr);
+    } else {
+      runs.push(currentRun);
+      currentRun = [curr];
+    }
+  }
+  runs.push(currentRun);
+
+  let bestRun: Array<{ col: number; val: number }> = [];
+  for (const run of runs) {
+    if (run.length > bestRun.length) {
+      bestRun = run;
+    }
+  }
+
+  if (bestRun.length < 2) return [];
+  const distinctValues = new Set(bestRun.map((item) => item.val));
+  if (distinctValues.size < 2) return [];
+
+  return bestRun.map((item, idx) => ({
+    col: item.col,
+    dayNumber: idx + 1,
+    label: `يوم ${item.val}`,
+  }));
 }
 
 interface DiscoveredDayCol extends ExcelDayColumnMeta {
@@ -540,18 +596,8 @@ function extractDayColumnsFromRow(
     return { cols: weekdayCols, pattern: 'weekday' };
   }
 
-  // 4) Try Sequential Numbers (1..31) appearing AFTER nameCol
-  const numericCols: DiscoveredDayCol[] = [];
-  for (let c = nameCol + 1; c < row.length; c++) {
-    const n = extractPureDayInteger(row[c].text);
-    if (n !== null) {
-      numericCols.push({
-        col: c,
-        dayNumber: numericCols.length + 1,
-        label: `يوم ${n}`,
-      });
-    }
-  }
+  // 4) Try Sequential Numbers (1..31) appearing AFTER nameCol (or anywhere when nameCol === -1)
+  const numericCols = extractSequentialNumericDayCols(row, nameCol >= 0 ? nameCol + 1 : 0);
   if (numericCols.length >= 2) {
     return { cols: numericCols, pattern: 'numeric_seq' };
   }
@@ -580,6 +626,22 @@ function isSummaryOrInvalidStudentName(rawName: string): boolean {
     'الاسماء',
     'م',
     'ت',
+    'ح',
+    'خ',
+    'غ',
+    'ع',
+    'حضور',
+    'حاضر',
+    'موجود',
+    'نعم',
+    'غياب',
+    'غائب',
+    'غايب',
+    'متغيب',
+    'لا',
+    'بعذر',
+    'عذر',
+    'معذور',
     'التسلسل',
     'العدد',
     'المجموع',
@@ -602,7 +664,7 @@ function isSummaryOrInvalidStudentName(rawName: string): boolean {
 }
 
 // ============================================================================
-// Cell Value Classification (with repeated ح / غ support)
+// Cell Value Classification (with repeated ح / غ and full Arabic wording)
 // ============================================================================
 
 const PRESENT_TOKENS = new Set([
@@ -614,7 +676,9 @@ const PRESENT_TOKENS = new Set([
   '✅',
   '1',
   'حاضر',
+  'حضور',
   'حضر',
+  'موجود',
   'p',
   'present',
   'yes',
@@ -633,7 +697,9 @@ const ABSENT_TOKENS = new Set([
   '0',
   'غائب',
   'غايب',
+  'غياب',
   'غاب',
+  'متغيب',
   'a',
   'absent',
   'no',
@@ -661,7 +727,7 @@ function classifyCellValue(rawText: string): RawCellKind {
   if (!norm) return 'empty';
   const compact = norm.replace(/\s+/g, '');
 
-  // Present: ح, حح, خ, ✓, 1, حاضر, or any repetition of ح (e.g. ححح)
+  // Present: ح, حح (or any repetition of ح), خ, ✓, ✔, 1, حاضر, حضور, موجود, نعم
   if (
     PRESENT_TOKENS.has(compact) ||
     PRESENT_TOKENS.has(norm) ||
@@ -671,7 +737,7 @@ function classifyCellValue(rawText: string): RawCellKind {
     return 'present';
   }
 
-  // Absent: غ, غغ, ✗, 0, غائب, or any repetition of غ
+  // Absent: غ, غغ (or any repetition of غ), ✗, ✘, ×, 0, غائب, غياب, متغيب, لا
   if (
     ABSENT_TOKENS.has(compact) ||
     ABSENT_TOKENS.has(norm) ||
@@ -681,6 +747,7 @@ function classifyCellValue(rawText: string): RawCellKind {
     return 'absent';
   }
 
+  // Excused codes: ع, م, عذر, بعذر, معذور
   if (
     EXCUSED_CODE_TOKENS.has(compact) ||
     EXCUSED_CODE_TOKENS.has(norm) ||
@@ -691,6 +758,39 @@ function classifyCellValue(rawText: string): RawCellKind {
 
   // Any descriptive note / merged excuse phrase (e.g. "لم يدري بأمر الحملة", "مريض", "مسافر")
   return 'text_note';
+}
+
+/**
+ * Checks whether a cell value looks like a genuine student name when inferring
+ * the Name column automatically (for sheets missing a Name column header).
+ */
+function isValidInferredStudentName(rawText: string): boolean {
+  const cleaned = cleanDisplayName(rawText);
+  if (cleaned.length < 2) return false;
+
+  const norm = normalizeText(cleaned);
+  if (norm.length < 2) return false;
+
+  // Reject pure numbers (including formatted integers/decimals/phone numbers)
+  if (/^[\d\s+.,/-]+$/.test(norm)) return false;
+
+  // Must contain Arabic or Latin letters
+  if (!/[a-z\u0621-\u064a]/i.test(norm)) return false;
+
+  // Reject summary rows, header keywords, and single-letter markers
+  if (isSummaryOrInvalidStudentName(cleaned)) return false;
+
+  // Reject any attendance/absence/excused symbol or keyword
+  const kind = classifyCellValue(cleaned);
+  if (kind === 'present' || kind === 'absent' || kind === 'excused_code' || kind === 'empty') {
+    return false;
+  }
+
+  // Reject pure date headers or standalone weekday labels
+  if (extractDateHeader({ text: cleaned, dateKey: null }) !== null) return false;
+  if (norm.split(' ').length === 1 && isWeekdayHeader(cleaned)) return false;
+
+  return true;
 }
 
 // ============================================================================
@@ -744,6 +844,105 @@ function buildWorksheetGrid(sheet: XLSX.WorkSheet): {
   return { grid, merges };
 }
 
+function extractMetaColumns(
+  metaRow: GridCell[],
+  upperRow: GridCell[] | null,
+  nameCol: number,
+  dayColIndexSet: Set<number>
+): {
+  phoneCol: number | null;
+  ageCol: number | null;
+  extraCols: Array<{ col: number; prefix: string }>;
+} {
+  let phoneCol: number | null = null;
+  let ageCol: number | null = null;
+  const extraCols: Array<{ col: number; prefix: string }> = [];
+  const colCount = Math.max(metaRow.length, upperRow?.length ?? 0);
+
+  for (let c = 0; c < colCount; c++) {
+    if (c === nameCol || dayColIndexSet.has(c)) continue;
+    const cellText = metaRow[c]?.text || upperRow?.[c]?.text || '';
+    const norm = normalizeHeaderText(cellText);
+    if (!norm) continue;
+
+    if (phoneCol === null && isPhoneHeader(norm)) {
+      phoneCol = c;
+      continue;
+    }
+    if (ageCol === null && isAgeHeader(norm)) {
+      ageCol = c;
+      continue;
+    }
+
+    const extraPrefix = isExtraInfoHeader(norm);
+    if (extraPrefix !== null) {
+      extraCols.push({ col: c, prefix: extraPrefix });
+    }
+  }
+
+  return { phoneCol, ageCol, extraCols };
+}
+
+/**
+ * Infers the student Name column when the header cell for Name is missing/blank.
+ * Scans up to 30 data rows below headerRowIndex across all non-day columns
+ * (preferring columns before the first day column, especially Col 0 / Col 1, on ties).
+ */
+function inferNameColumnFromData(
+  grid: GridCell[][],
+  headerRowIndex: number,
+  dayCols: DiscoveredDayCol[]
+): { nameCol: number; validCount: number } | null {
+  const dayColSet = new Set<number>(dayCols.map((d) => d.col));
+  const firstDayCol = dayCols.reduce((min, d) => Math.min(min, d.col), Number.MAX_SAFE_INTEGER);
+  const dataStart = headerRowIndex + 1;
+  const dataEnd = Math.min(grid.length, dataStart + 30);
+  if (dataStart >= dataEnd) return null;
+
+  let maxCols = grid[headerRowIndex]?.length ?? 0;
+  for (let r = dataStart; r < dataEnd; r++) {
+    if (grid[r] && grid[r].length > maxCols) {
+      maxCols = grid[r].length;
+    }
+  }
+
+  let bestCol = -1;
+  let bestCount = 0;
+
+  for (let c = 0; c < maxCols; c++) {
+    if (dayColSet.has(c)) continue;
+
+    // Skip columns explicitly labeled as phone/age/totals/notes if another column has names
+    const headerLabel = normalizeHeaderText(grid[headerRowIndex]?.[c]?.text ?? '');
+    if (headerLabel && (isPhoneHeader(headerLabel) || isAgeHeader(headerLabel))) continue;
+
+    let validCount = 0;
+    for (let r = dataStart; r < dataEnd; r++) {
+      const text = grid[r]?.[c]?.text ?? '';
+      if (isValidInferredStudentName(text)) {
+        validCount++;
+      }
+    }
+
+    if (validCount < 2) continue;
+
+    const isBetter =
+      validCount > bestCount ||
+      (validCount === bestCount &&
+        bestCol !== -1 &&
+        c < firstDayCol &&
+        bestCol >= firstDayCol);
+
+    if (bestCol === -1 || isBetter) {
+      bestCol = c;
+      bestCount = validCount;
+    }
+  }
+
+  if (bestCol === -1) return null;
+  return { nameCol: bestCol, validCount: bestCount };
+}
+
 function detectHeaderInfo(grid: GridCell[][], merges: XLSX.Range[]): SheetHeaderInfo | null {
   const scanLimit = Math.min(grid.length, 15);
 
@@ -765,7 +964,8 @@ function detectHeaderInfo(grid: GridCell[][], merges: XLSX.Range[]): SheetHeader
     }
   }
 
-  let best: (SheetHeaderInfo & { score: number }) | null = null;
+  // Pass 1: Standard detection with explicit Name column header
+  let bestExplicit: (SheetHeaderInfo & { score: number }) | null = null;
 
   for (let r = 0; r < scanLimit; r++) {
     const row = headerGrid[r];
@@ -787,7 +987,9 @@ function detectHeaderInfo(grid: GridCell[][], merges: XLSX.Range[]): SheetHeader
     // Inspect row r and row r+1 for day columns (handles merged 2-row headers cleanly)
     const sameRowDays = extractDayColumnsFromRow(row, nameCol);
     const nextRow = r + 1 < scanLimit ? headerGrid[r + 1] : null;
-    const nextRowDays = nextRow ? extractDayColumnsFromRow(nextRow, nameCol) : { cols: [], pattern: 'none' as ExcelDayPattern };
+    const nextRowDays = nextRow
+      ? extractDayColumnsFromRow(nextRow, nameCol)
+      : { cols: [], pattern: 'none' as ExcelDayPattern };
 
     let chosenDays = sameRowDays;
     let effectiveHeaderRow = r;
@@ -821,38 +1023,18 @@ function detectHeaderInfo(grid: GridCell[][], merges: XLSX.Range[]): SheetHeader
     // Score: rows with day columns strongly beat names-only rows; still allow names-only!
     const score = chosenDays.cols.length * 10 + bestNameScore;
 
-    if (!best || score > best.score) {
-      let phoneCol: number | null = null;
-      let ageCol: number | null = null;
-      const extraCols: Array<{ col: number; prefix: string }> = [];
+    if (!bestExplicit || score > bestExplicit.score) {
       const dayColIndexSet = new Set<number>(chosenDays.cols.map((d) => d.col));
-
       const metaRow = headerGrid[effectiveHeaderRow];
       const upperRow = effectiveHeaderRow !== r ? headerGrid[r] : null;
-      const colCount = Math.max(metaRow.length, upperRow?.length ?? 0);
+      const { phoneCol, ageCol, extraCols } = extractMetaColumns(
+        metaRow,
+        upperRow,
+        nameCol,
+        dayColIndexSet
+      );
 
-      for (let c = 0; c < colCount; c++) {
-        if (c === nameCol || dayColIndexSet.has(c)) continue;
-        const cellText = metaRow[c]?.text || upperRow?.[c]?.text || '';
-        const norm = normalizeHeaderText(cellText);
-        if (!norm) continue;
-
-        if (phoneCol === null && isPhoneHeader(norm)) {
-          phoneCol = c;
-          continue;
-        }
-        if (ageCol === null && isAgeHeader(norm)) {
-          ageCol = c;
-          continue;
-        }
-
-        const extraPrefix = isExtraInfoHeader(norm);
-        if (extraPrefix !== null) {
-          extraCols.push({ col: c, prefix: extraPrefix });
-        }
-      }
-
-      best = {
+      bestExplicit = {
         headerRowIndex: effectiveHeaderRow,
         nameCol,
         phoneCol,
@@ -865,9 +1047,87 @@ function detectHeaderInfo(grid: GridCell[][], merges: XLSX.Range[]): SheetHeader
     }
   }
 
-  if (!best) return null;
-  const { score: _ignored, ...headerInfo } = best;
-  return headerInfo;
+  // If explicit Name header found with day columns, return immediately
+  if (bestExplicit && bestExplicit.dayCols.length > 0) {
+    const { score: _ignored, ...headerInfo } = bestExplicit;
+    return headerInfo;
+  }
+
+  // Pass 2 (Fallback): Headerless Name column — look for any row in first 15 rows
+  // containing >= 2 day columns, then infer the Name column from the 30 rows below it.
+  let bestInferred: (SheetHeaderInfo & { score: number }) | null = null;
+
+  for (let r = 0; r < scanLimit; r++) {
+    const row = headerGrid[r];
+    if (!row) continue;
+
+    const discovered = extractDayColumnsFromRow(row, -1);
+    if (discovered.cols.length < 2) continue;
+
+    const inferredName = inferNameColumnFromData(grid, r, discovered.cols);
+    if (!inferredName) continue;
+
+    // Re-extract / filter day columns now that nameCol is known so any serial column
+    // before nameCol is excluded from numeric day columns, keeping all days after nameCol.
+    let finalDays = discovered;
+    if (discovered.pattern === 'numeric_seq') {
+      const postNameNumeric = extractSequentialNumericDayCols(row, inferredName.nameCol + 1);
+      if (postNameNumeric.length < 2) continue;
+      finalDays = { cols: postNameNumeric, pattern: 'numeric_seq' };
+    } else {
+      const filteredCols = discovered.cols
+        .filter((d) => d.col !== inferredName.nameCol)
+        .map((d, idx) =>
+          discovered.pattern === 'day_number' ? d : { ...d, dayNumber: idx + 1 }
+        );
+      if (filteredCols.length < 2) continue;
+      finalDays = { cols: filteredCols, pattern: discovered.pattern };
+    }
+
+    const patternBonus =
+      finalDays.pattern === 'explicit_date'
+        ? 4
+        : finalDays.pattern === 'day_number'
+        ? 3
+        : finalDays.pattern === 'weekday'
+        ? 2
+        : 1;
+    const score = finalDays.cols.length * 10 + inferredName.validCount + patternBonus;
+
+    if (!bestInferred || score > bestInferred.score) {
+      const dayColIndexSet = new Set<number>(finalDays.cols.map((d) => d.col));
+      const { phoneCol, ageCol, extraCols } = extractMetaColumns(
+        headerGrid[r],
+        r > 0 ? headerGrid[r - 1] : null,
+        inferredName.nameCol,
+        dayColIndexSet
+      );
+
+      bestInferred = {
+        headerRowIndex: r,
+        nameCol: inferredName.nameCol,
+        phoneCol,
+        ageCol,
+        extraCols,
+        dayCols: finalDays.cols,
+        dayPattern: finalDays.pattern,
+        score,
+      };
+    }
+  }
+
+  if (bestInferred) {
+    const { score: _ignored, ...headerInfo } = bestInferred;
+    return headerInfo;
+  }
+
+  // Fallback to explicit names-only sheet if found in Pass 1
+  if (bestExplicit) {
+    const { score: _ignored, ...headerInfo } = bestExplicit;
+    return headerInfo;
+  }
+
+  return null;
 }
 
 function getFirstNonEmptyRowPreview(grid: GridCell[][]): string {
@@ -1091,7 +1351,7 @@ export async function parseExcelWorkbook(file: File): Promise<ParsedExcelWorkboo
     const sheetsSummary = workbook.SheetNames.join('، ');
     const headerHint = firstRowDiagnostic ? ` — أول صف مقروء: [${firstRowDiagnostic}]` : '';
     throw new Error(
-      `لم يُعثر على جدول طلاب صالح يحتوي على عمود «الاسم». الأوراق الموجودة: (${sheetsSummary})${headerHint}`
+      `لم يُعثر على جدول طلاب صالح (عمود أسماء أو أعمدة أيام حضور). الأوراق الموجودة: (${sheetsSummary})${headerHint}`
     );
   }
 
