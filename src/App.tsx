@@ -36,6 +36,13 @@ import {
 } from './utils/reports';
 import { exportAllMosquesExcel, exportMonthlyExcel } from './utils/excelExport';
 import {
+  buildFinalImportState,
+  ExcelImportOptions,
+  ExcelPreviewSummary,
+  ParsedExcelWorkbook,
+  parseExcelWorkbook,
+} from './utils/excelImport';
+import {
   deleteDeviceRecordInFirestore,
   deleteMosqueCompletely,
   deleteStudentFromFirestore,
@@ -45,6 +52,7 @@ import {
   loadMosqueLocalCache,
   markAllPresentInFirestore,
   markMosqueDeviceLoggedOut,
+  mergeImportToMosqueFirestore,
   registerOrUpdateMosqueDevice,
   saveCachedSession,
   saveMosqueLocalCache,
@@ -79,6 +87,7 @@ import { SuperAdminDashboard } from './components/SuperAdminDashboard';
 import { AddMosqueModal } from './components/AddMosqueModal';
 import { EditMosqueModal } from './components/EditMosqueModal';
 import { MosqueDevicesModal } from './components/MosqueDevicesModal';
+import { ExcelImportModal } from './components/ExcelImportModal';
 
 function getInitialMosqueFromSession(session: CachedSession | null): MosqueDoc | null {
   if (!session?.mosqueId) return null;
@@ -160,6 +169,8 @@ export default function App() {
   const [isStudentModalOpen, setIsStudentModalOpen] = useState(false);
   const [editingStudent, setEditingStudent] = useState<Student | null>(null);
   const [deletingStudent, setDeletingStudent] = useState<Student | null>(null);
+  const [parsedExcelWorkbook, setParsedExcelWorkbook] = useState<ParsedExcelWorkbook | null>(null);
+  const [isImportingExcel, setIsImportingExcel] = useState(false);
 
   // Toast
   const [toast, setToast] = useState<ToastMessage | null>(null);
@@ -981,6 +992,78 @@ export default function App() {
     [showToast]
   );
 
+  const handleSelectExcelFile = useCallback(
+    async (file: File) => {
+      const mosqueId = activeMosqueRef.current?.id;
+      if (!mosqueId) {
+        showToast('يرجى فتح المسجد أولاً قبل استيراد ملف الإكسل.', 'error');
+        return;
+      }
+
+      try {
+        const parsed = await parseExcelWorkbook(file);
+        setIsSettingsOpen(false);
+        setParsedExcelWorkbook(parsed);
+      } catch (err) {
+        const msg =
+          err instanceof Error && err.message
+            ? err.message
+            : 'تعذّر قراءة ملف الإكسل، تأكد من أنه ملف .xlsx أو .xls صالح.';
+        showToast(msg, 'error');
+      }
+    },
+    [showToast]
+  );
+
+  const handleConfirmExcelImport = useCallback(
+    async (preview: ExcelPreviewSummary, options: ExcelImportOptions) => {
+      const mosqueId = activeMosqueRef.current?.id;
+      if (!mosqueId) {
+        showToast('يرجى فتح المسجد أولاً قبل حفظ البيانات.', 'error');
+        return;
+      }
+
+      setIsImportingExcel(true);
+      try {
+        const merged = buildFinalImportState(data, preview, options.saveMode);
+
+        // Apply immediately to local UI & per-mosque offline cache
+        setData(merged.nextState);
+        saveMosqueLocalCache(mosqueId, merged.nextState);
+
+        if (options.saveMode === 'replace') {
+          await importBackupToMosqueFirestore(mosqueId, merged.nextState);
+        } else {
+          await mergeImportToMosqueFirestore(
+            mosqueId,
+            merged.affectedStudents,
+            merged.nextState.attendance,
+            merged.affectedDateKeys
+          );
+        }
+
+        setParsedExcelWorkbook(null);
+
+        if (options.saveMode === 'replace') {
+          showToast(
+            `تم استبدال بيانات المسجد بنجاح (${merged.nextState.students.length} طالب و ${merged.importedRecordsCount} سجل حضور).`,
+            'success'
+          );
+        } else {
+          showToast(
+            `تم استيراد ودمج بيانات الإكسل بنجاح (${merged.addedStudentsCount} طالب جديد، ${merged.updatedStudentsCount} محدّث، و ${merged.importedRecordsCount} سجل حضور).`,
+            'success'
+          );
+        }
+      } catch {
+        showToast('حدث خطأ أثناء حفظ بيانات الإكسل ومزامنتها، يرجى المحاولة مرة أخرى.', 'error');
+      } finally {
+        setIsImportingExcel(false);
+      }
+    },
+    [data, showToast]
+  );
+
   // =========================================================================
   // Auth / Role Screen Routing
   // =========================================================================
@@ -1314,6 +1397,16 @@ export default function App() {
         onExportCsv={handleExportCsv}
         onExportBackup={handleExportBackup}
         onRestoreBackupFile={handleRestoreBackupFile}
+        onSelectExcelFile={handleSelectExcelFile}
+      />
+
+      <ExcelImportModal
+        parsedWorkbook={parsedExcelWorkbook}
+        mosqueName={activeMosque?.name ?? 'المسجد'}
+        existingStudentCount={data.students.length}
+        isImporting={isImportingExcel}
+        onClose={() => !isImportingExcel && setParsedExcelWorkbook(null)}
+        onConfirm={handleConfirmExcelImport}
       />
 
       <Toast toast={toast} />

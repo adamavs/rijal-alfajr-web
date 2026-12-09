@@ -713,3 +713,81 @@ export async function importBackupToMosqueFirestore(
     }
   }
 }
+
+/**
+ * Merges imported students and affected attendance dates into a mosque's Firestore
+ * subcollections using chunked writeBatch operations without deleting existing records.
+ */
+export async function mergeImportToMosqueFirestore(
+  mosqueId: string,
+  studentsToUpsert: Student[],
+  allAttendance: AttendanceRecord[],
+  affectedDateKeys: string[]
+): Promise<void> {
+  const now = Date.now();
+  type BatchOp = (batch: ReturnType<typeof writeBatch>) => void;
+  const ops: BatchOp[] = [];
+
+  for (const s of studentsToUpsert) {
+    const ref = doc(db, 'mosques', mosqueId, 'students', String(s.id));
+    ops.push((b) =>
+      b.set(
+        ref,
+        {
+          id: s.id,
+          name: s.name,
+          phone: s.phone,
+          note: s.note,
+          createdAt: s.createdAt,
+        },
+        { merge: true }
+      )
+    );
+  }
+
+  const affectedDateSet = new Set(affectedDateKeys);
+  const byDate = new Map<string, Record<string, RecordedStatusValue>>();
+  for (const rec of allAttendance) {
+    if (!affectedDateSet.has(rec.dateKey)) continue;
+    let map = byDate.get(rec.dateKey);
+    if (!map) {
+      map = {};
+      byDate.set(rec.dateKey, map);
+    }
+    map[String(rec.studentId)] = rec.status;
+  }
+
+  for (const [dateKey, records] of byDate.entries()) {
+    const ref = doc(db, 'mosques', mosqueId, 'attendance', dateKey);
+    ops.push((b) =>
+      b.set(
+        ref,
+        {
+          dateKey,
+          records,
+          updatedAt: now,
+        },
+        { merge: true }
+      )
+    );
+  }
+
+  const mosqueRef = doc(db, 'mosques', mosqueId);
+  ops.push((b) => b.set(mosqueRef, { lastSyncAt: now }, { merge: true }));
+
+  const CHUNK_SIZE = 400;
+  for (let i = 0; i < ops.length; i += CHUNK_SIZE) {
+    const batch = writeBatch(db);
+    const slice = ops.slice(i, i + CHUNK_SIZE);
+    for (const applyOp of slice) {
+      applyOp(batch);
+    }
+    const commitPromise = batch.commit();
+    if (typeof navigator === 'undefined' || navigator.onLine) {
+      await commitPromise;
+    } else {
+      commitPromise.catch(() => {});
+    }
+  }
+}
+

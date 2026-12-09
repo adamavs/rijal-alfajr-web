@@ -23,6 +23,7 @@ interface SettingsDrawerProps {
   onExportCsv: () => void;
   onExportBackup: () => void;
   onRestoreBackupFile: (file: File) => void;
+  onSelectExcelFile: (file: File) => void;
 }
 
 export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
@@ -37,8 +38,10 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   onExportCsv,
   onExportBackup,
   onRestoreBackupFile,
+  onSelectExcelFile,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const excelInputRef = useRef<HTMLInputElement | null>(null);
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
 
@@ -48,6 +51,14 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
     const file = e.target.files?.[0];
     if (file) {
       onRestoreBackupFile(file);
+    }
+    e.target.value = '';
+  };
+
+  const handleExcelFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) {
+      onSelectExcelFile(file);
     }
     e.target.value = '';
   };
@@ -315,12 +326,49 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
               </div>
             </button>
 
+            <button
+              type="button"
+              onClick={() => excelInputRef.current?.click()}
+              className="flex w-full items-center gap-3 rounded-2xl border p-3.5 text-right transition-transform active:scale-[0.98]"
+              style={{
+                backgroundColor: 'var(--card-elevated)',
+                borderColor: 'var(--present)',
+                color: 'var(--text)',
+              }}
+            >
+              <span
+                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl"
+                style={{
+                  backgroundColor: 'var(--present-bg)',
+                  color: 'var(--present)',
+                }}
+              >
+                <FileSpreadsheet className="h-5 w-5" />
+              </span>
+              <div className="min-w-0 flex-1">
+                <div className="font-display text-sm font-bold">
+                  استيراد من ملف إكسل (Excel)
+                </div>
+                <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                  قراءة ذكية لأوراق المسابقة (تحت/فوق 18) ومعاينة قبل الحفظ
+                </div>
+              </div>
+            </button>
+
             <input
               ref={fileInputRef}
               type="file"
               accept=".json,application/json"
               className="hidden"
               onChange={handleFileChange}
+            />
+
+            <input
+              ref={excelInputRef}
+              type="file"
+              accept=".xlsx,.xls,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"
+              className="hidden"
+              onChange={handleExcelFileChange}
             />
           </div>
 
