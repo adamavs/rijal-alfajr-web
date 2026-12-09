@@ -5,10 +5,17 @@ import {
   RecordedStatusValue,
   Student,
 } from '../types';
-import { addDays, parseDateKey, toDateKey } from './dates';
+import { addDays, pad2, parseDateKey, toDateKey } from './dates';
 import { AppDataState } from './storage';
 
 export type ExcelBranchKey = 'under18' | 'over18' | 'general';
+
+export type ExcelDayPattern =
+  | 'day_number'
+  | 'weekday'
+  | 'explicit_date'
+  | 'numeric_seq'
+  | 'none';
 
 export type RawCellKind =
   | 'present'
@@ -16,6 +23,13 @@ export type RawCellKind =
   | 'excused_code'
   | 'text_note'
   | 'empty';
+
+export interface ExcelDayColumnMeta {
+  dayNumber: number; // 1-based sequential index
+  label: string;
+  explicitDateKey?: string; // "YYYY-MM-DD" when header has full date or Excel Date
+  partialMonthDay?: { month: number; day: number }; // when header is DD/MM without year
+}
 
 export interface ParsedDayCell {
   dayNumber: number;
@@ -38,6 +52,10 @@ export interface ParsedExcelWorkbook {
   fileName: string;
   sheetNamesUsed: string[];
   hasCompetitionBranches: boolean;
+  isNamesOnly: boolean;
+  hasExplicitDates: boolean;
+  detectedDayPattern: ExcelDayPattern;
+  dayColumns: ExcelDayColumnMeta[];
   rows: ParsedExcelStudentRow[];
   detectedLastDay: number;
   maxDayColumn: number;
@@ -77,6 +95,9 @@ export interface ExcelPreviewSummary {
   startDateKey: string;
   endDateKey: string;
   daysCount: number;
+  isNamesOnly: boolean;
+  hasExplicitDates: boolean;
+  dayNumberToDateKey: Map<number, string>;
 }
 
 export interface MergedImportResult {
@@ -89,7 +110,7 @@ export interface MergedImportResult {
 }
 
 // ============================================================================
-// Normalization Helpers
+// Text & Number Normalization
 // ============================================================================
 
 const ARABIC_INDIC_MAP: Record<string, string> = {
@@ -126,80 +147,145 @@ export function cleanDisplayName(raw: string): string {
     .trim();
 }
 
-export function normalizeArabicKey(raw: string): string {
+/**
+ * Normalizes Arabic/English text:
+ * - Converts Arabic/Persian digits to ASCII 0-9
+ * - Unifies أ/إ/آ/ٱ -> ا, ة -> ه, ى -> ي
+ * - Strips Arabic diacritics (tashkeel), tatweel, and extra spaces
+ */
+export function normalizeText(raw: string): string {
   return normalizeDigits(cleanDisplayName(raw))
-    .replace(/[\u0640\u064B-\u065F\u0670]/g, '') // remove tatweel & tashkeel
+    .replace(/[\u0640\u064B-\u065F\u0670]/g, '')
     .replace(/[أإآٱ]/g, 'ا')
+    .replace(/ة/g, 'ه')
     .replace(/ى/g, 'ي')
+    .replace(/\s+/g, ' ')
+    .trim()
     .toLowerCase();
 }
 
-function normalizeHeaderText(raw: string): string {
-  return normalizeArabicKey(raw).replace(/[:：\-_]/g, ' ').replace(/\s+/g, ' ').trim();
+export function normalizeArabicKey(raw: string): string {
+  return normalizeText(raw);
 }
 
-function getCellText(cell: XLSX.CellObject | undefined): string {
-  if (!cell || cell.v === undefined || cell.v === null) return '';
-  if (typeof cell.w === 'string' && cell.w.trim() !== '') {
-    return cleanDisplayName(cell.w);
+function normalizeHeaderText(raw: string): string {
+  return normalizeText(raw).replace(/[:：\-_/\\|()]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+interface GridCell {
+  text: string;
+  dateKey: string | null;
+}
+
+function excelDateToDateKey(dt: Date): string | null {
+  if (!(dt instanceof Date) || Number.isNaN(dt.getTime())) return null;
+  // Guard against Excel's ~23:59:59 floating-point rounding artifact
+  const adjusted =
+    dt.getHours() === 23 && dt.getMinutes() >= 55
+      ? new Date(dt.getTime() + 10 * 60 * 1000)
+      : dt;
+  const year = adjusted.getFullYear();
+  if (year < 2000 || year > 2100) return null;
+  return `${year}-${pad2(adjusted.getMonth() + 1)}-${pad2(adjusted.getDate())}`;
+}
+
+function extractGridCell(cell: XLSX.CellObject | undefined): GridCell {
+  if (!cell || cell.v === undefined || cell.v === null) {
+    return { text: '', dateKey: null };
   }
-  return cleanDisplayName(String(cell.v));
+
+  if (cell.v instanceof Date) {
+    const dk = excelDateToDateKey(cell.v);
+    const label =
+      typeof cell.w === 'string' && cell.w.trim() !== ''
+        ? cleanDisplayName(cell.w)
+        : dk ?? '';
+    return { text: label, dateKey: dk };
+  }
+
+  if (typeof cell.w === 'string' && cell.w.trim() !== '') {
+    return { text: cleanDisplayName(cell.w), dateKey: null };
+  }
+  return { text: cleanDisplayName(String(cell.v)), dateKey: null };
 }
 
 // ============================================================================
-// Sheet & Header Detection
+// Sheet, Branch, Age, Name & Multi-Format Day Column Detection
 // ============================================================================
 
 function isIgnoredSheetName(sheetName: string): boolean {
-  const norm = normalizeArabicKey(sheetName);
+  const norm = normalizeText(sheetName);
   return norm.includes('الهيكل العام') || norm.includes('سفير الفجر');
 }
 
-function detectCompetitionBranch(
+function detectCompetitionBranchFromSheetName(
   sheetName: string
 ): { branchKey: ExcelBranchKey; branchLabel: string } | null {
-  const norm = normalizeArabicKey(sheetName).replace(/\s+/g, '');
-  if (norm.includes('تحت18') || norm.includes('اقل من 18'.replace(/\s+/g, ''))) {
+  const compact = normalizeText(sheetName).replace(/\s+/g, '');
+  if (compact.includes('تحت18') || compact.includes('اقلمن18')) {
     return { branchKey: 'under18', branchLabel: 'تحت 18' };
   }
-  if (norm.includes('فوق18') || norm.includes('اكبر من 18'.replace(/\s+/g, ''))) {
+  if (compact.includes('فوق18') || compact.includes('اكبرمن18')) {
     return { branchKey: 'over18', branchLabel: 'فوق 18' };
   }
   return null;
 }
 
-function extractDayNumber(headerCell: string): number | null {
-  const norm = normalizeArabicKey(headerCell);
+function parseValidAge(raw: string): number | null {
+  const norm = normalizeText(raw);
   if (!norm) return null;
-  // Matches: يوم1, يوم 1, اليوم 1, يوم-1, يوم 12 (السبت), etc.
-  const match = norm.match(/^(?:ال)?يوم\s*[-_/:#]?\s*(\d{1,2})(?:\b|\s|\(|$)/);
+  // Accept pure integer (e.g. "15") or integer with age unit (e.g. "15 سنه" / "15 عام")
+  // Strictly ignore non-numeric typos such as "ح" or "غ"
+  const match = norm.match(/^(\d{1,2})(?:\s*(?:سنه|سنوات|عام|اعوام))?$/);
   if (!match) return null;
-  const num = Number.parseInt(match[1], 10);
-  if (!Number.isFinite(num) || num < 1 || num > 62) return null;
-  return num;
+  const age = Number.parseInt(match[1], 10);
+  if (!Number.isFinite(age) || age < 3 || age > 99) return null;
+  return age;
 }
 
-function isNameHeader(normHeader: string): number {
-  if (!normHeader) return 0;
+function isNameHeader(rawCell: string): number {
+  const norm = normalizeHeaderText(rawCell);
+  if (!norm) return 0;
+
+  // Exclude unrelated name columns
   if (
-    normHeader === 'الاسم' ||
-    normHeader === 'الاسم الكامل' ||
-    normHeader === 'اسم الطالب' ||
-    normHeader === 'الاسم الثلاثي' ||
-    normHeader === 'الاسم الرباعي'
+    norm.includes('مسجد') ||
+    norm.includes('مشرف') ||
+    norm.includes('حلقه') ||
+    norm.includes('الحي')
   ) {
-    return 3;
+    return 0;
   }
-  if (normHeader.includes('الاسم الكامل') || normHeader.includes('اسم الطالب')) {
+
+  const exactHigh = new Set([
+    'الاسم',
+    'الاسم الكامل',
+    'اسم الطالب',
+    'الاسم الثلاثي',
+    'الاسم الرباعي',
+    'اسم المتسابق',
+    'الاسم اليوم',
+    'الاسم يوم',
+    'الطالب',
+    'المتسابق',
+    'الاسماء',
+  ]);
+  if (exactHigh.has(norm)) return 3;
+
+  if (
+    norm.includes('الاسم الكامل') ||
+    norm.includes('اسم الطالب') ||
+    norm.includes('اسم المتسابق') ||
+    norm.startsWith('الاسم')
+  ) {
     return 2;
   }
-  if (
-    normHeader.includes('الاسم') &&
-    !normHeader.includes('المسجد') &&
-    !normHeader.includes('المشرف')
-  ) {
+
+  const keywords = ['الاسم', 'اسم', 'الطالب', 'المتسابق', 'الاسماء'];
+  if (keywords.some((kw) => norm === kw || norm.includes(kw))) {
     return 1;
   }
+
   return 0;
 }
 
@@ -211,7 +297,18 @@ function isPhoneHeader(normHeader: string): boolean {
     normHeader.includes('تليفون') ||
     normHeader.includes('موبايل') ||
     normHeader.includes('واتس') ||
-    normHeader.includes('التواصل')
+    normHeader.includes('التواصل') ||
+    normHeader.includes('رقم الاتصال')
+  );
+}
+
+function isAgeHeader(normHeader: string): boolean {
+  return (
+    normHeader === 'العمر' ||
+    normHeader === 'عمر' ||
+    normHeader === 'السن' ||
+    normHeader.includes('العمر') ||
+    normHeader.includes('السن')
   );
 }
 
@@ -228,39 +325,259 @@ function isExtraInfoHeader(normHeader: string): string | null {
   ) {
     return null;
   }
-  if (normHeader.includes('العمر') || normHeader === 'عمر' || normHeader.includes('السن')) {
-    return 'العمر';
-  }
   if (
     normHeader.includes('الحي') ||
     normHeader === 'حي' ||
     normHeader.includes('السكن') ||
-    normHeader.includes('الحارة') ||
-    normHeader.includes('المنطقة')
+    normHeader.includes('الحاره') ||
+    normHeader.includes('المنطقه')
   ) {
     return 'الحي';
   }
-  if (normHeader.includes('الحلقة') || normHeader.includes('ملاحظ')) {
+  if (normHeader.includes('الحلقه') || normHeader.includes('ملاحظ') || normHeader.includes('الفئه')) {
     return '';
   }
   return null;
 }
 
+function isNonDayMetaHeader(rawCell: string): boolean {
+  const norm = normalizeHeaderText(rawCell);
+  if (!norm) return false;
+  if (isNameHeader(rawCell) > 0) return true;
+  if (isPhoneHeader(norm) || isAgeHeader(norm)) return true;
+  const metaKeywords = [
+    'مجموع',
+    'اجمالي',
+    'نسب',
+    'حضور',
+    'غياب',
+    'ترتيب',
+    'نقاط',
+    'ملاحظ',
+    'السلسله',
+    'التسلسل',
+    'الرقم',
+    'الحلقه',
+    'الحي',
+    'السكن',
+  ];
+  return metaKeywords.some((kw) => norm.includes(kw));
+}
+
+// Pattern 1: "يوم + رقم" (e.g. يوم1, يوم 2, اليوم ١)
+function extractDayNumberHeader(rawText: string): number | null {
+  const norm = normalizeText(rawText);
+  if (!norm) return null;
+  const match = norm.match(/^(?:ال)?يوم\s*[-_/:#]?\s*(\d{1,2})(?:\b|\s|\(|$)/);
+  if (!match) return null;
+  const num = Number.parseInt(match[1], 10);
+  if (!Number.isFinite(num) || num < 1 || num > 62) return null;
+  return num;
+}
+
+// Pattern 2: Arabic weekday names (احد، اثنين/اثني، ثلاثاء/ثلاث، اربعاء/اربع، خميس، جمعه، سبت)
+const WEEKDAY_STEMS = [
+  'احد',
+  'اثنين',
+  'اثني',
+  'ثلاثاء',
+  'ثلاث',
+  'اربعاء',
+  'اربع',
+  'خميس',
+  'جمعه',
+  'سبت',
+] as const;
+
+function isWeekdayHeader(rawText: string): boolean {
+  if (!rawText || isNonDayMetaHeader(rawText)) return false;
+  const norm = normalizeText(rawText);
+  if (!norm) return false;
+  const compact = norm.replace(/\s+/g, '');
+  return WEEKDAY_STEMS.some((stem) => compact.includes(stem));
+}
+
+// Pattern 3: Real dates (Excel Date object, YYYY-MM-DD, DD/MM/YYYY, DD/MM)
+function extractDateHeader(
+  cell: GridCell
+): { explicitDateKey?: string; partialMonthDay?: { month: number; day: number }; label: string } | null {
+  if (cell.dateKey) {
+    const [, m, d] = cell.dateKey.split('-');
+    return {
+      explicitDateKey: cell.dateKey,
+      label: cell.text || `${d}/${m}`,
+    };
+  }
+
+  const norm = normalizeText(cell.text);
+  if (!norm) return null;
+
+  // YYYY-MM-DD or YYYY/MM/DD
+  const isoMatch = norm.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
+  if (isoMatch) {
+    const y = Number.parseInt(isoMatch[1], 10);
+    const m = Number.parseInt(isoMatch[2], 10);
+    const d = Number.parseInt(isoMatch[3], 10);
+    if (y >= 2000 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      const dk = `${y}-${pad2(m)}-${pad2(d)}`;
+      if (parseDateKey(dk)) {
+        return { explicitDateKey: dk, label: `${pad2(d)}/${pad2(m)}` };
+      }
+    }
+  }
+
+  // DD/MM/YYYY or DD-MM-YYYY (also supports 2-digit year like DD/MM/26)
+  const dmyMatch = norm.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})$/);
+  if (dmyMatch) {
+    let d = Number.parseInt(dmyMatch[1], 10);
+    let m = Number.parseInt(dmyMatch[2], 10);
+    let y = Number.parseInt(dmyMatch[3], 10);
+    if (y < 100) y += 2000;
+    // If month > 12 and day <= 12 (US MM/DD/YYYY), swap gracefully
+    if (m > 12 && d <= 12) {
+      const tmp = d;
+      d = m;
+      m = tmp;
+    }
+    if (y >= 2000 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      const dk = `${y}-${pad2(m)}-${pad2(d)}`;
+      if (parseDateKey(dk)) {
+        return { explicitDateKey: dk, label: `${pad2(d)}/${pad2(m)}` };
+      }
+    }
+  }
+
+  // DD/MM or DD-MM (without year)
+  const dmMatch = norm.match(/^(\d{1,2})[-/](\d{1,2})$/);
+  if (dmMatch) {
+    let d = Number.parseInt(dmMatch[1], 10);
+    let m = Number.parseInt(dmMatch[2], 10);
+    if (m > 12 && d <= 12) {
+      const tmp = d;
+      d = m;
+      m = tmp;
+    }
+    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return {
+        partialMonthDay: { month: m, day: d },
+        label: `${pad2(d)}/${pad2(m)}`,
+      };
+    }
+  }
+
+  return null;
+}
+
+// Pattern 4: Pure integer 1..31 after the Name column
+function extractPureDayInteger(rawText: string): number | null {
+  const norm = normalizeText(rawText);
+  if (!/^\d{1,2}$/.test(norm)) return null;
+  const n = Number.parseInt(norm, 10);
+  if (!Number.isFinite(n) || n < 1 || n > 31) return null;
+  return n;
+}
+
+interface DiscoveredDayCol extends ExcelDayColumnMeta {
+  col: number;
+}
+
+function extractDayColumnsFromRow(
+  row: GridCell[],
+  nameCol: number
+): { cols: DiscoveredDayCol[]; pattern: ExcelDayPattern } {
+  // 1) Try "يوم + رقم"
+  const dayNumCols: DiscoveredDayCol[] = [];
+  const seenDayNums = new Set<number>();
+  for (let c = 0; c < row.length; c++) {
+    if (c === nameCol) continue;
+    const dn = extractDayNumberHeader(row[c].text);
+    if (dn !== null && !seenDayNums.has(dn)) {
+      seenDayNums.add(dn);
+      dayNumCols.push({
+        col: c,
+        dayNumber: dn,
+        label: row[c].text || `يوم ${dn}`,
+      });
+    }
+  }
+  if (dayNumCols.length > 0) {
+    dayNumCols.sort((a, b) => a.dayNumber - b.dayNumber);
+    return { cols: dayNumCols, pattern: 'day_number' };
+  }
+
+  // 2) Try Real Dates (Excel Date or DD/MM / DD/MM/YYYY / YYYY-MM-DD)
+  const dateCols: DiscoveredDayCol[] = [];
+  for (let c = 0; c < row.length; c++) {
+    if (c === nameCol) continue;
+    const parsedDate = extractDateHeader(row[c]);
+    if (parsedDate) {
+      dateCols.push({
+        col: c,
+        dayNumber: dateCols.length + 1,
+        label: parsedDate.label,
+        explicitDateKey: parsedDate.explicitDateKey,
+        partialMonthDay: parsedDate.partialMonthDay,
+      });
+    }
+  }
+  if (dateCols.length > 0) {
+    return { cols: dateCols, pattern: 'explicit_date' };
+  }
+
+  // 3) Try Arabic Weekday Names (ordered sequentially from start column)
+  const weekdayCols: DiscoveredDayCol[] = [];
+  for (let c = 0; c < row.length; c++) {
+    if (c === nameCol) continue;
+    if (isWeekdayHeader(row[c].text)) {
+      weekdayCols.push({
+        col: c,
+        dayNumber: weekdayCols.length + 1,
+        label: row[c].text,
+      });
+    }
+  }
+  if (weekdayCols.length > 0) {
+    return { cols: weekdayCols, pattern: 'weekday' };
+  }
+
+  // 4) Try Sequential Numbers (1..31) appearing AFTER nameCol
+  const numericCols: DiscoveredDayCol[] = [];
+  for (let c = nameCol + 1; c < row.length; c++) {
+    const n = extractPureDayInteger(row[c].text);
+    if (n !== null) {
+      numericCols.push({
+        col: c,
+        dayNumber: numericCols.length + 1,
+        label: `يوم ${n}`,
+      });
+    }
+  }
+  if (numericCols.length >= 2) {
+    return { cols: numericCols, pattern: 'numeric_seq' };
+  }
+
+  return { cols: [], pattern: 'none' };
+}
+
 function isSummaryOrInvalidStudentName(rawName: string): boolean {
   const cleaned = cleanDisplayName(rawName);
   if (!cleaned) return true;
-  const norm = normalizeArabicKey(cleaned);
+  const norm = normalizeText(cleaned);
   if (!norm) return true;
 
-  // Pure numbers or punctuation (no letters)
+  // Must contain at least one Arabic or Latin letter
   if (!/[a-z\u0621-\u064a]/i.test(norm)) return true;
 
   const exactSkips = new Set([
     'الاسم',
     'الاسم الكامل',
     'اسم الطالب',
+    'اسم المتسابق',
     'الاسم الثلاثي',
     'الاسم الرباعي',
+    'الطالب',
+    'المتسابق',
+    'الاسماء',
     'م',
     'ت',
     'التسلسل',
@@ -278,14 +595,14 @@ function isSummaryOrInvalidStudentName(rawName: string): boolean {
     'مجموع الغياب',
     'عدد الحضور',
     'عدد الغياب',
-    'نسبة الحضور',
+    'نسبه الحضور',
     'المتوسط',
   ];
   return containsSkips.some((kw) => norm.includes(kw));
 }
 
 // ============================================================================
-// Cell Value Classification
+// Cell Value Classification (with repeated ح / غ support)
 // ============================================================================
 
 const PRESENT_TOKENS = new Set([
@@ -315,6 +632,7 @@ const ABSENT_TOKENS = new Set([
   'x',
   '0',
   'غائب',
+  'غايب',
   'غاب',
   'a',
   'absent',
@@ -328,7 +646,6 @@ const EXCUSED_CODE_TOKENS = new Set([
   'عذر',
   'بعذر',
   'معذور',
-  'مستأذن',
   'مستاذن',
   'e',
   'excused',
@@ -340,16 +657,35 @@ function classifyCellValue(rawText: string): RawCellKind {
     return 'empty';
   }
 
-  const norm = normalizeArabicKey(cleaned);
+  const norm = normalizeText(cleaned);
   if (!norm) return 'empty';
+  const compact = norm.replace(/\s+/g, '');
 
-  if (PRESENT_TOKENS.has(norm) || PRESENT_TOKENS.has(cleaned)) {
+  // Present: ح, حح, خ, ✓, 1, حاضر, or any repetition of ح (e.g. ححح)
+  if (
+    PRESENT_TOKENS.has(compact) ||
+    PRESENT_TOKENS.has(norm) ||
+    PRESENT_TOKENS.has(cleaned) ||
+    /^ح+$/.test(compact)
+  ) {
     return 'present';
   }
-  if (ABSENT_TOKENS.has(norm) || ABSENT_TOKENS.has(cleaned)) {
+
+  // Absent: غ, غغ, ✗, 0, غائب, or any repetition of غ
+  if (
+    ABSENT_TOKENS.has(compact) ||
+    ABSENT_TOKENS.has(norm) ||
+    ABSENT_TOKENS.has(cleaned) ||
+    /^غ+$/.test(compact)
+  ) {
     return 'absent';
   }
-  if (EXCUSED_CODE_TOKENS.has(norm) || EXCUSED_CODE_TOKENS.has(cleaned)) {
+
+  if (
+    EXCUSED_CODE_TOKENS.has(compact) ||
+    EXCUSED_CODE_TOKENS.has(norm) ||
+    EXCUSED_CODE_TOKENS.has(cleaned)
+  ) {
     return 'excused_code';
   }
 
@@ -365,21 +701,21 @@ interface SheetHeaderInfo {
   headerRowIndex: number;
   nameCol: number;
   phoneCol: number | null;
+  ageCol: number | null;
   extraCols: Array<{ col: number; prefix: string }>;
-  dayCols: Array<{ col: number; dayNumber: number }>;
+  dayCols: DiscoveredDayCol[];
+  dayPattern: ExcelDayPattern;
 }
 
 function buildWorksheetGrid(sheet: XLSX.WorkSheet): {
-  grid: string[][];
+  grid: GridCell[][];
   merges: XLSX.Range[];
-  maxRow: number;
-  maxCol: number;
 } {
   const ref = sheet['!ref'];
   const merges: XLSX.Range[] = Array.isArray(sheet['!merges']) ? sheet['!merges'] : [];
 
   if (!ref) {
-    return { grid: [], merges, maxRow: -1, maxCol: -1 };
+    return { grid: [], merges };
   }
 
   const range = XLSX.utils.decode_range(ref);
@@ -391,8 +727,8 @@ function buildWorksheetGrid(sheet: XLSX.WorkSheet): {
     if (m.e.c > maxCol) maxCol = m.e.c;
   }
 
-  const grid: string[][] = Array.from({ length: maxRow + 1 }, () =>
-    Array.from({ length: maxCol + 1 }, () => '')
+  const grid: GridCell[][] = Array.from({ length: maxRow + 1 }, () =>
+    Array.from({ length: maxCol + 1 }, () => ({ text: '', dateKey: null }))
   );
 
   for (let r = range.s.r; r <= maxRow; r++) {
@@ -400,26 +736,31 @@ function buildWorksheetGrid(sheet: XLSX.WorkSheet): {
       const addr = XLSX.utils.encode_cell({ r, c });
       const cell = sheet[addr] as XLSX.CellObject | undefined;
       if (cell) {
-        grid[r][c] = getCellText(cell);
+        grid[r][c] = extractGridCell(cell);
       }
     }
   }
 
-  return { grid, merges, maxRow, maxCol };
+  return { grid, merges };
 }
 
-function detectHeaderInfo(grid: string[][], merges: XLSX.Range[]): SheetHeaderInfo | null {
-  const scanLimit = Math.min(grid.length, 30);
+function detectHeaderInfo(grid: GridCell[][], merges: XLSX.Range[]): SheetHeaderInfo | null {
+  const scanLimit = Math.min(grid.length, 15);
 
-  // Temporarily propagate vertical merges within header scan rows so multi-row headers match cleanly
-  const headerGrid = grid.slice(0, scanLimit).map((row) => [...row]);
+  // Propagate vertical merges within the first 15 rows so multi-row headers match cleanly
+  const headerGrid: GridCell[][] = grid
+    .slice(0, scanLimit)
+    .map((row) => row.map((c) => ({ ...c })));
+
   for (const m of merges) {
     if (m.s.r < scanLimit && m.s.c === m.e.c && m.e.r > m.s.r) {
-      const val = grid[m.s.r]?.[m.s.c] ?? '';
-      if (!val) continue;
+      const src = grid[m.s.r]?.[m.s.c];
+      if (!src || (!src.text && !src.dateKey)) continue;
       const endR = Math.min(m.e.r, scanLimit - 1);
       for (let r = m.s.r; r <= endR; r++) {
-        if (!headerGrid[r][m.s.c]) headerGrid[r][m.s.c] = val;
+        if (!headerGrid[r][m.s.c].text && !headerGrid[r][m.s.c].dateKey) {
+          headerGrid[r][m.s.c] = { ...src };
+        }
       }
     }
   }
@@ -432,49 +773,59 @@ function detectHeaderInfo(grid: string[][], merges: XLSX.Range[]): SheetHeaderIn
 
     let nameCol = -1;
     let bestNameScore = 0;
-    const dayColsMap = new Map<number, number>(); // dayNumber -> col
 
     for (let c = 0; c < row.length; c++) {
-      const norm = normalizeHeaderText(row[c]);
-      if (!norm) continue;
-
-      const nameScore = isNameHeader(norm);
+      const nameScore = isNameHeader(row[c].text);
       if (nameScore > bestNameScore) {
         bestNameScore = nameScore;
         nameCol = c;
       }
-
-      const dayNum = extractDayNumber(row[c]);
-      if (dayNum !== null && !dayColsMap.has(dayNum)) {
-        dayColsMap.set(dayNum, c);
-      }
     }
 
-    // Handle 2-row headers where Name is on row r and Day columns are on row r+1
+    if (nameCol === -1) continue;
+
+    // Inspect row r and row r+1 for day columns (handles merged 2-row headers cleanly)
+    const sameRowDays = extractDayColumnsFromRow(row, nameCol);
+    const nextRow = r + 1 < scanLimit ? headerGrid[r + 1] : null;
+    const nextRowDays = nextRow ? extractDayColumnsFromRow(nextRow, nameCol) : { cols: [], pattern: 'none' as ExcelDayPattern };
+
+    let chosenDays = sameRowDays;
     let effectiveHeaderRow = r;
-    if (nameCol !== -1 && dayColsMap.size === 0 && r + 1 < scanLimit) {
-      const nextRow = headerGrid[r + 1];
-      if (nextRow) {
-        for (let c = 0; c < nextRow.length; c++) {
-          const dayNum = extractDayNumber(nextRow[c]);
-          if (dayNum !== null && !dayColsMap.has(dayNum)) {
-            dayColsMap.set(dayNum, c);
-          }
-        }
-        if (dayColsMap.size > 0) {
+
+    if (nextRow && nextRowDays.cols.length > 0) {
+      // Check if row r+1 is a sub-header (its name cell is empty, same as row r from vertical merge, or a header keyword)
+      const nextNameCell = nextRow[nameCol]?.text ?? '';
+      const nextRowIsSubHeader =
+        !nextNameCell ||
+        normalizeText(nextNameCell) === normalizeText(row[nameCol].text) ||
+        isNameHeader(nextNameCell) > 0;
+
+      if (nextRowIsSubHeader) {
+        if (sameRowDays.cols.length === 0) {
+          chosenDays = nextRowDays;
+          effectiveHeaderRow = r + 1;
+        } else if (
+          nextRowDays.pattern === 'explicit_date' &&
+          sameRowDays.pattern !== 'explicit_date'
+        ) {
+          // Prefer explicit dates from sub-header row (e.g. Row 1: الأحد/الإثنين, Row 2: 29/11, 30/11)
+          chosenDays = nextRowDays;
+          effectiveHeaderRow = r + 1;
+        } else {
+          // Keep row r's day columns (e.g. يوم 1, يوم 2) but skip sub-header row r+1
           effectiveHeaderRow = r + 1;
         }
       }
     }
 
-    if (nameCol === -1 || dayColsMap.size === 0) continue;
+    // Score: rows with day columns strongly beat names-only rows; still allow names-only!
+    const score = chosenDays.cols.length * 10 + bestNameScore;
 
-    const score = dayColsMap.size * 10 + bestNameScore;
     if (!best || score > best.score) {
-      // Find optional phone and extra info columns on row r (and effectiveHeaderRow)
       let phoneCol: number | null = null;
+      let ageCol: number | null = null;
       const extraCols: Array<{ col: number; prefix: string }> = [];
-      const dayColIndexSet = new Set<number>(dayColsMap.values());
+      const dayColIndexSet = new Set<number>(chosenDays.cols.map((d) => d.col));
 
       const metaRow = headerGrid[effectiveHeaderRow];
       const upperRow = effectiveHeaderRow !== r ? headerGrid[r] : null;
@@ -482,12 +833,16 @@ function detectHeaderInfo(grid: string[][], merges: XLSX.Range[]): SheetHeaderIn
 
       for (let c = 0; c < colCount; c++) {
         if (c === nameCol || dayColIndexSet.has(c)) continue;
-        const cellText = metaRow[c] || upperRow?.[c] || '';
+        const cellText = metaRow[c]?.text || upperRow?.[c]?.text || '';
         const norm = normalizeHeaderText(cellText);
         if (!norm) continue;
 
         if (phoneCol === null && isPhoneHeader(norm)) {
           phoneCol = c;
+          continue;
+        }
+        if (ageCol === null && isAgeHeader(norm)) {
+          ageCol = c;
           continue;
         }
 
@@ -497,16 +852,14 @@ function detectHeaderInfo(grid: string[][], merges: XLSX.Range[]): SheetHeaderIn
         }
       }
 
-      const dayCols = Array.from(dayColsMap.entries())
-        .map(([dayNumber, col]) => ({ col, dayNumber }))
-        .sort((a, b) => a.dayNumber - b.dayNumber);
-
       best = {
         headerRowIndex: effectiveHeaderRow,
         nameCol,
         phoneCol,
+        ageCol,
         extraCols,
-        dayCols,
+        dayCols: chosenDays.cols,
+        dayPattern: chosenDays.pattern,
         score,
       };
     }
@@ -517,13 +870,27 @@ function detectHeaderInfo(grid: string[][], merges: XLSX.Range[]): SheetHeaderIn
   return headerInfo;
 }
 
+function getFirstNonEmptyRowPreview(grid: GridCell[][]): string {
+  for (let r = 0; r < Math.min(grid.length, 15); r++) {
+    const vals = grid[r]
+      .map((c) => c.text)
+      .filter((t) => t.trim() !== '')
+      .slice(0, 6);
+    if (vals.length > 0) {
+      return vals.join(' | ');
+    }
+  }
+  return 'ورقة فارغة';
+}
+
 function parseSingleWorksheet(
   sheet: XLSX.WorkSheet,
   sheetName: string,
-  branchKey: ExcelBranchKey,
-  branchLabel: string
+  sheetBranch: { branchKey: ExcelBranchKey; branchLabel: string } | null
 ): {
   rows: ParsedExcelStudentRow[];
+  dayColumns: ExcelDayColumnMeta[];
+  dayPattern: ExcelDayPattern;
   detectedLastDay: number;
   maxDayColumn: number;
   mergedCellsExpanded: number;
@@ -541,10 +908,9 @@ function parseSingleWorksheet(
   let mergedCellsExpanded = 0;
   for (const m of merges) {
     if (m.e.r <= header.headerRowIndex) continue;
-    const topLeftVal = grid[m.s.r]?.[m.s.c] ?? '';
-    if (!topLeftVal) continue;
+    const topLeft = grid[m.s.r]?.[m.s.c];
+    if (!topLeft || !topLeft.text) continue;
 
-    // Check if this merge covers any day column
     let touchesDayCol = false;
     for (let c = m.s.c; c <= m.e.c; c++) {
       if (dayColIndexSet.has(c)) {
@@ -560,8 +926,8 @@ function parseSingleWorksheet(
       for (let c = m.s.c; c <= m.e.c; c++) {
         if (!dayColIndexSet.has(c)) continue;
         if (r === m.s.r && c === m.s.c) continue;
-        if (!grid[r][c]) {
-          grid[r][c] = topLeftVal;
+        if (!grid[r][c].text) {
+          grid[r][c] = { ...topLeft };
           mergedCellsExpanded++;
         }
       }
@@ -577,25 +943,52 @@ function parseSingleWorksheet(
     const row = grid[r];
     if (!row) continue;
 
-    const rawName = row[header.nameCol] ?? '';
+    const rawName = row[header.nameCol]?.text ?? '';
     if (isSummaryOrInvalidStudentName(rawName)) continue;
 
     const name = cleanDisplayName(rawName);
-    const normalizedName = normalizeArabicKey(name);
+    const normalizedName = normalizeText(name);
 
-    const rawPhone = header.phoneCol !== null ? cleanDisplayName(row[header.phoneCol] ?? '') : '';
+    const rawPhone =
+      header.phoneCol !== null ? cleanDisplayName(row[header.phoneCol]?.text ?? '') : '';
     const phone = normalizeDigits(rawPhone);
 
+    // Smart branch detection:
+    // 1. Sheet name ("تحت 18" / "فوق 18")
+    // 2. Otherwise Age column (> 18 => "فوق 18", <= 18 => "تحت 18"), ignoring non-numeric typos
+    let rowBranchKey: ExcelBranchKey = sheetBranch?.branchKey ?? 'general';
+    let rowBranchLabel = sheetBranch?.branchLabel ?? '';
+
     const extraNotes: string[] = [];
+
+    if (header.ageCol !== null) {
+      const rawAge = row[header.ageCol]?.text ?? '';
+      const numericAge = parseValidAge(rawAge);
+      if (numericAge !== null) {
+        if (rowBranchKey === 'general') {
+          if (numericAge > 18) {
+            rowBranchKey = 'over18';
+            rowBranchLabel = 'فوق 18';
+          } else {
+            rowBranchKey = 'under18';
+            rowBranchLabel = 'تحت 18';
+          }
+        } else {
+          extraNotes.push(`العمر: ${numericAge}`);
+        }
+      }
+      // Non-numeric typos in Age column (like "ح") are intentionally ignored
+    }
+
     for (const extra of header.extraCols) {
-      const val = cleanDisplayName(row[extra.col] ?? '');
+      const val = cleanDisplayName(row[extra.col]?.text ?? '');
       if (!val || val === '-' || val === '—') continue;
       extraNotes.push(extra.prefix ? `${extra.prefix}: ${val}` : val);
     }
 
     const days = new Map<number, ParsedDayCell>();
     for (const { col, dayNumber } of header.dayCols) {
-      const rawText = cleanDisplayName(row[col] ?? '');
+      const rawText = cleanDisplayName(row[col]?.text ?? '');
       const kind = classifyCellValue(rawText);
       days.set(dayNumber, { dayNumber, kind, rawText });
 
@@ -609,15 +1002,26 @@ function parseSingleWorksheet(
       normalizedName,
       phone,
       extraNotes,
-      branchKey,
-      branchLabel,
+      branchKey: rowBranchKey,
+      branchLabel: rowBranchLabel,
       sheetName,
       days,
     });
   }
 
+  const dayColumns: ExcelDayColumnMeta[] = header.dayCols.map(
+    ({ dayNumber, label, explicitDateKey, partialMonthDay }) => ({
+      dayNumber,
+      label,
+      explicitDateKey,
+      partialMonthDay,
+    })
+  );
+
   return {
     rows,
+    dayColumns,
+    dayPattern: header.dayPattern,
     detectedLastDay,
     maxDayColumn,
     mergedCellsExpanded,
@@ -630,80 +1034,96 @@ function parseSingleWorksheet(
 
 export async function parseExcelWorkbook(file: File): Promise<ParsedExcelWorkbook> {
   const buffer = await file.arrayBuffer();
-  const workbook = XLSX.read(buffer, { type: 'array', cellDates: false });
+  // cellStyles: false avoids crashes on mobile/WPS-edited stylesheets; cellDates: true parses Date headers
+  const workbook = XLSX.read(buffer, {
+    type: 'array',
+    cellStyles: false,
+    cellDates: true,
+  });
 
   if (!workbook.SheetNames || workbook.SheetNames.length === 0) {
     throw new Error('ملف الإكسل لا يحتوي على أي أوراق عمل.');
   }
 
-  // Filter out ignored competition helper sheets
+  // Ignore ONLY administrative sheets ("الهيكل العام", "سفير الفجر") and scan all remaining sheets
   const candidateSheets = workbook.SheetNames.filter((name) => !isIgnoredSheetName(name));
-
-  // Check for competition template branches ("تحت 18" / "فوق 18")
-  const branchSheets: Array<{
-    sheetName: string;
-    branchKey: ExcelBranchKey;
-    branchLabel: string;
-  }> = [];
-
-  for (const name of candidateSheets) {
-    const detected = detectCompetitionBranch(name);
-    if (detected) {
-      branchSheets.push({ sheetName: name, ...detected });
-    }
-  }
-
-  const hasCompetitionBranches = branchSheets.length > 0;
-  const sheetsToRead = hasCompetitionBranches
-    ? branchSheets
-    : candidateSheets.map((sheetName) => ({
-        sheetName,
-        branchKey: 'general' as ExcelBranchKey,
-        branchLabel: '',
-      }));
 
   const allRows: ParsedExcelStudentRow[] = [];
   const sheetNamesUsed: string[] = [];
+  const dayColumnsMap = new Map<number, ExcelDayColumnMeta>();
+  let detectedDayPattern: ExcelDayPattern = 'none';
   let detectedLastDay = 0;
   let maxDayColumn = 0;
   let mergedCellsExpanded = 0;
+  let firstRowDiagnostic = '';
 
-  for (const item of sheetsToRead) {
-    const sheet = workbook.Sheets[item.sheetName];
+  for (const sheetName of candidateSheets) {
+    const sheet = workbook.Sheets[sheetName];
     if (!sheet) continue;
 
-    const result = parseSingleWorksheet(
-      sheet,
-      item.sheetName,
-      item.branchKey,
-      item.branchLabel
-    );
+    if (!firstRowDiagnostic) {
+      const { grid } = buildWorksheetGrid(sheet);
+      firstRowDiagnostic = getFirstNonEmptyRowPreview(grid);
+    }
+
+    const sheetBranch = detectCompetitionBranchFromSheetName(sheetName);
+    const result = parseSingleWorksheet(sheet, sheetName, sheetBranch);
     if (!result || result.rows.length === 0) continue;
 
-    sheetNamesUsed.push(item.sheetName);
+    sheetNamesUsed.push(sheetName);
     allRows.push(...result.rows);
+
+    for (const colMeta of result.dayColumns) {
+      if (!dayColumnsMap.has(colMeta.dayNumber)) {
+        dayColumnsMap.set(colMeta.dayNumber, colMeta);
+      }
+    }
+
+    if (detectedDayPattern === 'none' && result.dayPattern !== 'none') {
+      detectedDayPattern = result.dayPattern;
+    }
     if (result.detectedLastDay > detectedLastDay) detectedLastDay = result.detectedLastDay;
     if (result.maxDayColumn > maxDayColumn) maxDayColumn = result.maxDayColumn;
     mergedCellsExpanded += result.mergedCellsExpanded;
   }
 
   if (allRows.length === 0) {
+    const sheetsSummary = workbook.SheetNames.join('، ');
+    const headerHint = firstRowDiagnostic ? ` — أول صف مقروء: [${firstRowDiagnostic}]` : '';
     throw new Error(
-      'لم يُعثر على جدول طلاب صالح يحتوي على عمود «الاسم» وأعمدة الأيام (يوم 1، يوم 2...) داخل الملف.'
+      `لم يُعثر على جدول طلاب صالح يحتوي على عمود «الاسم». الأوراق الموجودة: (${sheetsSummary})${headerHint}`
     );
   }
 
-  const safeMaxDay = Math.max(1, maxDayColumn);
-  const safeDetectedLast =
-    detectedLastDay > 0 ? Math.min(detectedLastDay, safeMaxDay) : safeMaxDay;
+  const dayColumns = Array.from(dayColumnsMap.values()).sort(
+    (a, b) => a.dayNumber - b.dayNumber
+  );
+
+  const isNamesOnly = maxDayColumn === 0;
+  const hasExplicitDates = dayColumns.some(
+    (c) => Boolean(c.explicitDateKey || c.partialMonthDay)
+  );
+  const hasCompetitionBranches = allRows.some(
+    (r) => r.branchKey === 'under18' || r.branchKey === 'over18'
+  );
+
+  const safeDetectedLast = isNamesOnly
+    ? 0
+    : detectedLastDay > 0
+    ? Math.min(detectedLastDay, maxDayColumn)
+    : maxDayColumn;
 
   return {
     fileName: file.name,
     sheetNamesUsed,
     hasCompetitionBranches,
+    isNamesOnly,
+    hasExplicitDates,
+    detectedDayPattern,
+    dayColumns,
     rows: allRows,
     detectedLastDay: safeDetectedLast,
-    maxDayColumn: safeMaxDay,
+    maxDayColumn,
     mergedCellsExpanded,
   };
 }
@@ -730,7 +1150,6 @@ function resolveDayStatus(
   if (kind === 'text_note') {
     return options.treatNotesAsExcused ? AttendanceStatus.EXCUSED : null;
   }
-  // empty
   return options.treatEmptyAsAbsent ? AttendanceStatus.ABSENT : null;
 }
 
@@ -746,29 +1165,87 @@ function buildStudentNote(branchLabel: string, extraNotes: string[]): string {
   return uniqueParts.join(' - ');
 }
 
+function resolveDayNumberToDateKeyMap(
+  parsed: ParsedExcelWorkbook,
+  startDateKeyInput: string,
+  clampedLastDay: number
+): Map<number, string> {
+  const map = new Map<number, string>();
+  if (clampedLastDay <= 0) return map;
+
+  const startDate = parseDateKey(startDateKeyInput) ?? new Date(2026, 10, 29);
+  const colMetaByDay = new Map<number, ExcelDayColumnMeta>();
+  for (const c of parsed.dayColumns) {
+    colMetaByDay.set(c.dayNumber, c);
+  }
+
+  let inferredYear = startDate.getFullYear();
+  let prevPartialMonth: number | null = null;
+
+  for (let d = 1; d <= clampedLastDay; d++) {
+    const meta = colMetaByDay.get(d);
+    if (meta?.explicitDateKey) {
+      map.set(d, meta.explicitDateKey);
+      const dt = parseDateKey(meta.explicitDateKey);
+      if (dt) {
+        inferredYear = dt.getFullYear();
+        prevPartialMonth = dt.getMonth() + 1;
+      }
+      continue;
+    }
+
+    if (meta?.partialMonthDay) {
+      const { month, day } = meta.partialMonthDay;
+      if (prevPartialMonth !== null && month < prevPartialMonth && prevPartialMonth >= 10) {
+        inferredYear++;
+      }
+      const candidate = `${inferredYear}-${pad2(month)}-${pad2(day)}`;
+      if (parseDateKey(candidate)) {
+        map.set(d, candidate);
+        prevPartialMonth = month;
+        continue;
+      }
+    }
+
+    map.set(d, toDateKey(addDays(startDate, d - 1)));
+  }
+
+  return map;
+}
+
 export function buildExcelPreview(
   parsed: ParsedExcelWorkbook,
   options: ExcelImportOptions
 ): ExcelPreviewSummary {
-  const clampedLastDay = Math.max(
-    1,
-    Math.min(Math.trunc(options.lastRecordedDay || 1), parsed.maxDayColumn)
+  const clampedLastDay = parsed.isNamesOnly
+    ? 0
+    : Math.max(1, Math.min(Math.trunc(options.lastRecordedDay || 1), parsed.maxDayColumn));
+
+  const dayNumberToDateKey = resolveDayNumberToDateKeyMap(
+    parsed,
+    options.startDateKey,
+    clampedLastDay
   );
 
-  const startDate = parseDateKey(options.startDateKey) ?? new Date(2026, 10, 29);
-  const startDateKey = toDateKey(startDate);
-  const endDateKey = toDateKey(addDays(startDate, clampedLastDay - 1));
+  const resolvedDates = Array.from(dayNumberToDateKey.values()).sort((a, b) =>
+    a.localeCompare(b)
+  );
+  const startDateKey = resolvedDates[0] ?? options.startDateKey;
+  const endDateKey =
+    resolvedDates.length > 0 ? resolvedDates[resolvedDates.length - 1] : options.startDateKey;
 
   const students: PreparedExcelStudent[] = [];
-  const branchNameIndex = new Map<string, number>(); // `${branchKey}|${normalizedName}` -> idx in students
+  const branchNameIndex = new Map<string, number>();
   let duplicatesMerged = 0;
 
   for (const row of parsed.rows) {
     const dayStatuses = new Map<number, RecordedStatusValue>();
-    for (let dayNum = 1; dayNum <= clampedLastDay; dayNum++) {
-      const resolved = resolveDayStatus(row.days.get(dayNum), options);
-      if (resolved !== null) {
-        dayStatuses.set(dayNum, resolved);
+    if (!parsed.isNamesOnly) {
+      for (let dayNum = 1; dayNum <= clampedLastDay; dayNum++) {
+        const resolved = resolveDayStatus(row.days.get(dayNum), options);
+        if (resolved !== null) {
+          dayStatuses.set(dayNum, resolved);
+        }
       }
     }
 
@@ -779,12 +1256,10 @@ export function buildExcelPreview(
       duplicatesMerged++;
       const target = students[existingIdx];
 
-      // Merge phone if missing
       if (!target.phone && row.phone) {
         target.phone = row.phone;
       }
 
-      // Merge any extra notes not already included
       if (row.extraNotes.length > 0) {
         const existingParts = target.note ? target.note.split(' - ') : [];
         for (const extra of row.extraNotes) {
@@ -795,7 +1270,6 @@ export function buildExcelPreview(
         target.note = existingParts.join(' - ');
       }
 
-      // Merge day statuses with priority: Present (1) > Excused (3) > Absent (2)
       for (let dayNum = 1; dayNum <= clampedLastDay; dayNum++) {
         const incoming = dayStatuses.get(dayNum);
         if (incoming === undefined) continue;
@@ -855,6 +1329,9 @@ export function buildExcelPreview(
     startDateKey,
     endDateKey,
     daysCount: clampedLastDay,
+    isNamesOnly: parsed.isNamesOnly,
+    hasExplicitDates: parsed.hasExplicitDates,
+    dayNumberToDateKey,
   };
 }
 
@@ -868,13 +1345,7 @@ export function buildFinalImportState(
   saveMode: 'merge' | 'replace'
 ): MergedImportResult {
   const now = Date.now();
-  const startDate = parseDateKey(preview.startDateKey) ?? new Date(2026, 10, 29);
-
-  // Precompute dateKeys for 1..daysCount
-  const dayToDateKey = new Map<number, string>();
-  for (let d = 1; d <= preview.daysCount; d++) {
-    dayToDateKey.set(d, toDateKey(addDays(startDate, d - 1)));
-  }
+  const dayToDateKey = preview.dayNumberToDateKey;
 
   if (saveMode === 'replace') {
     const newStudents: Student[] = [];
@@ -920,13 +1391,12 @@ export function buildFinalImportState(
   const mergedStudents: Student[] = existingState.students.map((s) => ({ ...s }));
   let nextId = mergedStudents.reduce((max, s) => (s.id > max ? s.id : max), 0) + 1;
 
-  // Build lookup of existing students by normalized name (and optional branch)
   const existingByBranchAndName = new Map<string, number>();
   const existingByName = new Map<string, number>();
 
   mergedStudents.forEach((s, idx) => {
-    const normName = normalizeArabicKey(s.name);
-    const normNote = normalizeArabicKey(s.note);
+    const normName = normalizeText(s.name);
+    const normNote = normalizeText(s.note);
     if (!existingByName.has(normName)) {
       existingByName.set(normName, idx);
     }
@@ -937,7 +1407,6 @@ export function buildFinalImportState(
     }
   });
 
-  // Start attendance map from all existing records
   const attendanceMap = new Map<string, AttendanceRecord>();
   for (const rec of existingState.attendance) {
     attendanceMap.set(`${rec.studentId}|${rec.dateKey}`, rec);
@@ -957,7 +1426,7 @@ export function buildFinalImportState(
     if (matchedIdx === undefined) {
       const candidateIdx = existingByName.get(item.normalizedName);
       if (candidateIdx !== undefined) {
-        const candidateNote = normalizeArabicKey(mergedStudents[candidateIdx].note);
+        const candidateNote = normalizeText(mergedStudents[candidateIdx].note);
         const candidateIsUnder =
           candidateNote.includes('تحت 18') || candidateNote.includes('تحت18');
         const candidateIsOver =
@@ -987,7 +1456,7 @@ export function buildFinalImportState(
         changed = true;
       } else if (
         item.branchLabel &&
-        !normalizeArabicKey(existing.note).includes(normalizeArabicKey(item.branchLabel))
+        !normalizeText(existing.note).includes(normalizeText(item.branchLabel))
       ) {
         existing.note = existing.note ? `${item.branchLabel} - ${existing.note}` : item.branchLabel;
         changed = true;
@@ -1018,7 +1487,6 @@ export function buildFinalImportState(
       addedStudentsCount++;
     }
 
-    // Apply imported day attendance records (updating/adding imported dates only)
     for (const [dayNum, status] of item.dayStatuses.entries()) {
       const dateKey = dayToDateKey.get(dayNum);
       if (!dateKey) continue;
