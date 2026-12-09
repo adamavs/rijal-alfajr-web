@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
+import { ExcelExportScope } from '../utils/excelExport';
 
 interface SettingsDrawerProps {
   isOpen: boolean;
@@ -19,7 +20,7 @@ interface SettingsDrawerProps {
   onClose: () => void;
   onCopyWhatsApp: () => void;
   onShareReport: () => void;
-  onExportExcel: () => void;
+  onExportExcel: (scope?: ExcelExportScope) => void;
   onExportCsv: () => void;
   onExportBackup: () => void;
   onRestoreBackupFile: (file: File) => void;
@@ -44,6 +45,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   const excelInputRef = useRef<HTMLInputElement | null>(null);
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
+  const [excelScope, setExcelScope] = useState<ExcelExportScope>('all');
 
   if (!isOpen) return null;
 
@@ -182,19 +184,57 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
             </button>
           </div>
 
-          {/* Group 2: Monthly Exports */}
+          {/* Group 2: Excel & Table Exports */}
           <div className="space-y-2.5">
-            <h3
-              className="font-display text-xs font-extrabold"
-              style={{ color: 'var(--text-muted)' }}
-            >
-              تصدير تقارير الشهر ({monthLabel})
-            </h3>
+            <div className="flex items-center justify-between gap-2">
+              <h3
+                className="font-display text-xs font-extrabold"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                تصدير تقارير الحضور
+              </h3>
+
+              {/* Scope Toggle: All Months (Default) vs Current Month Only */}
+              <div
+                className="inline-flex rounded-xl border p-0.5 text-[11px]"
+                style={{
+                  backgroundColor: 'var(--card-elevated)',
+                  borderColor: 'var(--border-subtle)',
+                }}
+                role="group"
+                aria-label="نطاق تصدير الإكسل"
+              >
+                <button
+                  type="button"
+                  onClick={() => setExcelScope('all')}
+                  className="font-display rounded-lg px-2.5 py-1 font-bold transition-colors"
+                  style={
+                    excelScope === 'all'
+                      ? { backgroundColor: 'var(--primary)', color: 'var(--bg)' }
+                      : { color: 'var(--text-muted)' }
+                  }
+                >
+                  كامل الشهور
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setExcelScope('month')}
+                  className="font-display rounded-lg px-2.5 py-1 font-bold transition-colors"
+                  style={
+                    excelScope === 'month'
+                      ? { backgroundColor: 'var(--primary)', color: 'var(--bg)' }
+                      : { color: 'var(--text-muted)' }
+                  }
+                >
+                  الشهر الحالي فقط
+                </button>
+              </div>
+            </div>
 
             <button
               type="button"
               onClick={() => {
-                onExportExcel();
+                onExportExcel(excelScope);
                 onClose();
               }}
               className="flex w-full items-center gap-3 rounded-2xl border p-3.5 text-right transition-transform active:scale-[0.98]"
@@ -215,10 +255,14 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
               </span>
               <div className="min-w-0 flex-1">
                 <div className="font-display text-sm font-bold">
-                  تصدير تقرير إكسل مفصّل (Excel .xlsx)
+                  {excelScope === 'all'
+                    ? 'تصدير تقرير إكسل الشامل (كامل الشهور)'
+                    : `تصدير تقرير إكسل (${monthLabel})`}
                 </div>
                 <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                  ورقتا عمل ملونتان وجاهزتان للطباعة الأفقية
+                  {excelScope === 'all'
+                    ? 'ورقة واحدة أفقية RTL بدون تجميد تشمل جميع الأيام المسجّلة'
+                    : 'ورقة واحدة أفقية RTL بدون تجميد لأيام الشهر المحدّد فقط'}
                 </div>
               </div>
             </button>

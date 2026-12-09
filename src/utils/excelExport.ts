@@ -266,154 +266,258 @@ function populateMonthlyMatrixSheet(
   return { grandPresent, grandAbsent, grandExcused, grandRecorded, overallCommitment };
 }
 
+export type ExcelExportScope = 'all' | 'month';
+
+function sanitizeFileSegment(raw: string): string {
+  const cleaned = raw
+    .replace(/[\\/:*?"<>|]/g, ' ')
+    .replace(/\s+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return cleaned || 'رجال_الفجر';
+}
+
+function formatDateColHeader(dateKey: string, includeYear: boolean): string {
+  const [y, m, d] = dateKey.split('-');
+  if (!y || !m || !d) return dateKey;
+  return includeYear ? `${d}/${m}/${y}` : `${d}/${m}`;
+}
+
+function collectAllRecordedDateKeys(
+  students: Student[],
+  attendance: AttendanceRecord[]
+): string[] {
+  const validStudentIds = new Set(students.map((s) => s.id));
+  const dateSet = new Set<string>();
+
+  for (const rec of attendance) {
+    if (!validStudentIds.has(rec.studentId)) continue;
+    if (
+      rec.status !== AttendanceStatus.PRESENT &&
+      rec.status !== AttendanceStatus.ABSENT &&
+      rec.status !== AttendanceStatus.EXCUSED
+    ) {
+      continue;
+    }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(rec.dateKey)) {
+      dateSet.add(rec.dateKey);
+    }
+  }
+
+  return Array.from(dateSet).sort((a, b) => a.localeCompare(b));
+}
+
 /**
- * Generates and downloads a print-ready styled .xlsx workbook for a single mosque:
- * - Two RTL worksheets, NO freeze panes
- * - Landscape print layout, fitToWidth: 1, fitToHeight: 0, printTitlesRow: '1:3'
+ * Generates and downloads a single-sheet, RTL, mobile-friendly (NO freeze panes) .xlsx report
+ * for a single mosque:
+ * - scope = 'all' (default): collects ALL recorded dates across all months/years chronologically
+ * - scope = 'month': exports the currently selected month's days
+ * Columns: م | اسم الطالب | الفئة / الملاحظة | الجوال | ...days... | أيام الحضور | أيام الغياب | أيام العذر | نسبة الالتزام %
  */
 export async function exportMonthlyExcel(
   students: Student[],
   attendance: AttendanceRecord[],
   year: number,
   monthIndex: number,
-  mosqueName?: string | null
+  mosqueName?: string | null,
+  scope: ExcelExportScope = 'all'
 ): Promise<string> {
   const today = getTodayDate();
+  const todayKey = toDateKey(today);
   const monthNumber = monthIndex + 1;
   const monthLabel = formatArabicMonthYear(year, monthIndex);
   const exportDateLabel = formatArabicFullDate(today);
   const index = buildAttendanceIndex(attendance);
 
-  const scopeTitle = mosqueName?.trim()
-    ? `رجال الفجر — ${mosqueName.trim()}`
-    : 'رجال الفجر';
-  const mainTitle = `تقرير حضور وغياب صلاة الفجر — ${scopeTitle} (${monthLabel})`;
+  const mosqueLabel = mosqueName?.trim() || 'رجال الفجر';
+
+  const dateKeys: string[] =
+    scope === 'month'
+      ? getMonthDays(year, monthIndex, todayKey).map((d) => d.dateKey)
+      : collectAllRecordedDateKeys(students, attendance);
+
+  const firstDateKey = dateKeys[0] ?? null;
+  const lastDateKey = dateKeys.length > 0 ? dateKeys[dateKeys.length - 1] : null;
+  const spansMultipleYears =
+    Boolean(firstDateKey && lastDateKey) &&
+    firstDateKey!.slice(0, 4) !== lastDateKey!.slice(0, 4);
+
+  let mainTitle: string;
+  if (scope === 'month') {
+    mainTitle = `تقرير الحضور الشهري - ${mosqueLabel} (${monthLabel})`;
+  } else if (firstDateKey && lastDateKey) {
+    mainTitle =
+      firstDateKey === lastDateKey
+        ? `تقرير الحضور الشامل - ${mosqueLabel} (${firstDateKey})`
+        : `تقرير الحضور الشامل - ${mosqueLabel} (من ${firstDateKey} إلى ${lastDateKey})`;
+  } else {
+    mainTitle = `تقرير الحضور الشامل - ${mosqueLabel}`;
+  }
+
+  const metaLine =
+    dateKeys.length > 0
+      ? `تاريخ التصدير: ${exportDateLabel}  |  عدد الطلاب: ${students.length}  |  عدد الأيام المرصودة: ${dateKeys.length}`
+      : `تاريخ التصدير: ${exportDateLabel}  |  عدد الطلاب: ${students.length}  |  لا توجد سجلات حضور مسجلة بعد`;
 
   const workbook = new ExcelJS.Workbook();
   workbook.creator = 'رجال الفجر';
   workbook.created = new Date();
 
-  // Sheet 1: جدول الحضور الشهري (RTL, landscape, NO freeze panes)
-  const sheet1 = workbook.addWorksheet('جدول الحضور الشهري', {
+  const sheetTitle = scope === 'month' ? 'تقرير الحضور الشهري' : 'تقرير الحضور الشامل';
+
+  // Single Worksheet: strictly RTL, landscape print-ready, NO freeze panes
+  const sheet = workbook.addWorksheet(sheetTitle, {
     views: [{ rightToLeft: true }],
     pageSetup: PRINT_PAGE_SETUP,
   });
 
-  const totals = populateMonthlyMatrixSheet(
-    sheet1,
-    students,
-    attendance,
-    year,
-    monthIndex,
-    today,
-    mainTitle,
-    exportDateLabel
-  );
-
-  // Sheet 2: ملخص الطلاب والإحصائيات (RTL, landscape, NO freeze panes)
-  const sheet2 = workbook.addWorksheet('ملخص الطلاب والإحصائيات', {
-    views: [{ rightToLeft: true }],
-    pageSetup: PRINT_PAGE_SETUP,
-  });
-
-  const sheet2Headers = [
-    'الترتيب',
+  const dayHeaders = dateKeys.map((dk) => formatDateColHeader(dk, spansMultipleYears));
+  const sheetHeaders = [
+    'م',
     'اسم الطالب',
-    'رقم الجوال',
-    'ملاحظة',
-    'مجموع الحضور',
-    'مجموع الغياب',
-    'بعذر / متأخر',
-    'نسبة الالتزام (%)',
-    'السلسلة الحالية',
-    'أطول سلسلة',
+    'الفئة / الملاحظة',
+    'الجوال',
+    ...dayHeaders,
+    'أيام الحضور',
+    'أيام الغياب',
+    'أيام العذر',
+    'نسبة الالتزام %',
   ];
 
-  applyBannerRows(
-    sheet2,
-    sheet2Headers.length,
-    mainTitle,
-    `تاريخ التصدير: ${exportDateLabel}  |  عدد الطلاب: ${students.length}`
-  );
+  applyBannerRows(sheet, sheetHeaders.length, mainTitle, metaLine);
 
-  const headerRow2 = sheet2.getRow(3);
-  headerRow2.values = sheet2Headers;
-  headerRow2.height = 32;
-  headerRow2.eachCell((cell) => {
+  const headerRow = sheet.getRow(3);
+  headerRow.values = sheetHeaders;
+  headerRow.height = 32;
+  headerRow.eachCell((cell) => {
     cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
     cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF102A52' } };
     cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
     cell.border = THIN_BORDER;
   });
 
-  const colWidths2 = [10, 28, 16, 26, 14, 14, 14, 16, 14, 14];
-  colWidths2.forEach((w, idx) => {
-    sheet2.getColumn(idx + 1).width = w;
-  });
+  // Track max lengths for clean auto-fit column widths
+  let maxNameLen = 'اسم الطالب'.length;
+  let maxNoteLen = 'الفئة / الملاحظة'.length;
+  let maxPhoneLen = 'الجوال'.length;
 
-  const rankedStats = getRankedMonthStats(students, index, year, monthIndex, today);
-  let maxCurrentStreak = 0;
-  let maxBestStreak = 0;
+  const dailyPresentTotals = new Array<number>(dateKeys.length).fill(0);
+  let grandPresent = 0;
+  let grandAbsent = 0;
+  let grandExcused = 0;
+  let grandRecorded = 0;
 
-  rankedStats.forEach((item, idx) => {
-    if (item.currentStreak > maxCurrentStreak) maxCurrentStreak = item.currentStreak;
-    if (item.bestStreak > maxBestStreak) maxBestStreak = item.bestStreak;
+  const summaryStartCol = 5 + dateKeys.length;
 
-    const row = sheet2.addRow([
+  students.forEach((student, idx) => {
+    if (student.name.length > maxNameLen) maxNameLen = student.name.length;
+    if (student.note.length > maxNoteLen) maxNoteLen = student.note.length;
+    if (student.phone.length > maxPhoneLen) maxPhoneLen = student.phone.length;
+
+    let studentPresent = 0;
+    let studentAbsent = 0;
+    let studentExcused = 0;
+
+    const rowValues: (string | number)[] = [
       idx + 1,
-      item.student.name,
-      item.student.phone || '-',
-      item.student.note || '-',
-      item.present,
-      item.absent,
-      item.excused,
-      `${item.commitment}%`,
-      item.currentStreak,
-      item.bestStreak,
-    ]);
+      student.name,
+      student.note || '',
+      student.phone || '',
+    ];
+
+    const statusesForRow: number[] = [];
+
+    dateKeys.forEach((dk, dIdx) => {
+      const st = getStatusFromIndex(index, student.id, dk);
+      statusesForRow.push(st);
+      if (st === AttendanceStatus.PRESENT) {
+        studentPresent++;
+        dailyPresentTotals[dIdx]++;
+        rowValues.push('ح');
+      } else if (st === AttendanceStatus.ABSENT) {
+        studentAbsent++;
+        rowValues.push('غ');
+      } else if (st === AttendanceStatus.EXCUSED) {
+        studentExcused++;
+        rowValues.push('ع');
+      } else {
+        rowValues.push('');
+      }
+    });
+
+    const studentRecorded = studentPresent + studentAbsent + studentExcused;
+    const commitment =
+      studentRecorded > 0 ? Math.floor((studentPresent * 100) / studentRecorded) : 0;
+
+    grandPresent += studentPresent;
+    grandAbsent += studentAbsent;
+    grandExcused += studentExcused;
+    grandRecorded += studentRecorded;
+
+    rowValues.push(studentPresent, studentAbsent, studentExcused, `${commitment}%`);
+
+    const row = sheet.addRow(rowValues);
     row.height = 24;
 
-    row.eachCell((cell, colNumber) => {
+    row.eachCell({ includeEmpty: true }, (cell, colNumber) => {
       cell.border = THIN_BORDER;
       cell.font = { name: 'Tajawal', size: 10, color: { argb: 'FF0D1B2E' } };
       cell.alignment = { horizontal: 'center', vertical: 'middle' };
 
-      if (colNumber === 2 || colNumber === 4) {
+      if (colNumber === 2 || colNumber === 3) {
         cell.alignment = { horizontal: 'right', vertical: 'middle' };
       }
-      if (colNumber === 1 || colNumber === 2) {
+      if (colNumber === 2) {
         cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FF0D1B2E' } };
       }
-      if (colNumber === 5) {
+
+      if (colNumber >= 5 && colNumber < summaryStartCol) {
+        const st = statusesForRow[colNumber - 5];
+        if (st === AttendanceStatus.PRESENT) {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDCFCE7' } };
+          cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FF15803D' } };
+        } else if (st === AttendanceStatus.ABSENT) {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEE2E2' } };
+          cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FFDC2626' } };
+        } else if (st === AttendanceStatus.EXCUSED) {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } };
+          cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FFB45309' } };
+        } else {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF8FAFC' } };
+        }
+      }
+
+      if (colNumber === summaryStartCol) {
         cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FF15803D' } };
-      } else if (colNumber === 6) {
+      } else if (colNumber === summaryStartCol + 1) {
         cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FFDC2626' } };
-      } else if (colNumber === 7) {
+      } else if (colNumber === summaryStartCol + 2) {
         cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FFB45309' } };
-      } else if (colNumber === 8) {
-        const c = getCommitmentColors(item.commitment);
+      } else if (colNumber === summaryStartCol + 3) {
+        const c = getCommitmentColors(commitment);
         cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: c.fill } };
         cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: c.font } };
-      } else if (colNumber === 9 || colNumber === 10) {
-        cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FFB77B0C' } };
       }
     });
   });
 
-  const summaryRow2 = sheet2.addRow([
+  const overallCommitment =
+    grandRecorded > 0 ? Math.floor((grandPresent * 100) / grandRecorded) : 0;
+
+  // Bottom Totals Row
+  const totalsRow = sheet.addRow([
     '',
     'الإجمالي',
     '',
     '',
-    totals.grandPresent,
-    totals.grandAbsent,
-    totals.grandExcused,
-    `${totals.overallCommitment}%`,
-    maxCurrentStreak,
-    maxBestStreak,
+    ...dailyPresentTotals,
+    grandPresent,
+    grandAbsent,
+    grandExcused,
+    `${overallCommitment}%`,
   ]);
-  summaryRow2.height = 28;
-  summaryRow2.eachCell((cell, colNumber) => {
+  totalsRow.height = 28;
+  totalsRow.eachCell({ includeEmpty: true }, (cell, colNumber) => {
     cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE6EFF8' } };
     cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FF102A52' } };
     cell.alignment = {
@@ -423,11 +527,34 @@ export async function exportMonthlyExcel(
     cell.border = THIN_BORDER;
   });
 
+  // Auto-fit column widths so Arabic names & date headers never truncate
+  sheet.getColumn(1).width = Math.max(5, String(students.length).length + 3);
+  sheet.getColumn(2).width = Math.max(20, Math.min(44, Math.ceil(maxNameLen * 1.15) + 4));
+  sheet.getColumn(3).width = Math.max(16, Math.min(34, Math.ceil(maxNoteLen * 1.1) + 4));
+  sheet.getColumn(4).width = Math.max(13, Math.min(20, maxPhoneLen + 3));
+
+  const dayColWidth = spansMultipleYears ? 12 : 8.5;
+  for (let i = 0; i < dateKeys.length; i++) {
+    sheet.getColumn(5 + i).width = dayColWidth;
+  }
+
+  sheet.getColumn(summaryStartCol).width = 12.5;
+  sheet.getColumn(summaryStartCol + 1).width = 12.5;
+  sheet.getColumn(summaryStartCol + 2).width = 12.5;
+  sheet.getColumn(summaryStartCol + 3).width = 15;
+
   const buffer = await workbook.xlsx.writeBuffer();
   const blob = new Blob([buffer], {
     type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   });
-  const filename = `rijal_al_fajr_${year}_${monthNumber}.xlsx`;
+
+  const safeMosque = sanitizeFileSegment(mosqueLabel);
+  const monthStr = String(monthNumber).padStart(2, '0');
+  const filename =
+    scope === 'month'
+      ? `تقرير_شهري_${safeMosque}_${year}-${monthStr}.xlsx`
+      : `تقرير_شامل_${safeMosque}_${todayKey}.xlsx`;
+
   triggerFileDownload(blob, filename);
   return filename;
 }

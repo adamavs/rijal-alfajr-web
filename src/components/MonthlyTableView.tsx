@@ -30,7 +30,7 @@ interface MonthlyTableViewProps {
   onNextMonth: () => void;
   onGoToTodayMonth: () => void;
   onSetStatus: (studentId: number, dateKey: string, status: AttendanceStatusValue) => void;
-  onExportExcel: () => void;
+  onExportExcel: (scope?: 'all' | 'month') => void;
   onExportCsv: () => void;
 }
 
@@ -156,7 +156,8 @@ export const MonthlyTableView: React.FC<MonthlyTableViewProps> = ({
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={onExportExcel}
+            onClick={() => onExportExcel('all')}
+            title="تصدير تقرير إكسل الشامل لكامل الشهور"
             className="font-display flex h-11 items-center gap-1.5 rounded-xl border px-3.5 text-xs font-bold transition-transform active:scale-95 whitespace-nowrap sm:text-sm"
             style={{
               backgroundColor: 'var(--present-bg)',
@@ -165,7 +166,7 @@ export const MonthlyTableView: React.FC<MonthlyTableViewProps> = ({
             }}
           >
             <FileSpreadsheet className="h-4 w-4 shrink-0" />
-            <span>Excel</span>
+            <span>تصدير إكسل</span>
           </button>
 
           <button

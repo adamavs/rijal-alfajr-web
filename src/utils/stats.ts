@@ -148,7 +148,46 @@ export function calculateStudentMonthStats(
 }
 
 /**
- * Sort comparator:
+ * Compute comprehensive student statistics across ALL recorded months & years
+ */
+export function calculateStudentAllTimeStats(
+  student: Student,
+  index: Map<number, Map<string, 1 | 2 | 3>>,
+  referenceDate: Date = getTodayDate()
+): StudentMonthStats {
+  const studentMap = index.get(student.id);
+
+  let present = 0;
+  let absent = 0;
+  let excused = 0;
+
+  if (studentMap) {
+    for (const status of studentMap.values()) {
+      if (status === AttendanceStatus.PRESENT) present++;
+      else if (status === AttendanceStatus.ABSENT) absent++;
+      else if (status === AttendanceStatus.EXCUSED) excused++;
+    }
+  }
+
+  const recorded = present + absent + excused;
+  const commitment = recorded > 0 ? Math.floor((present * 100) / recorded) : 0;
+  const currentStreak = calculateCurrentStreak(studentMap, referenceDate);
+  const bestStreak = calculateBestStreak(studentMap);
+
+  return {
+    student,
+    present,
+    absent,
+    excused,
+    recorded,
+    commitment,
+    currentStreak,
+    bestStreak,
+  };
+}
+
+/**
+ * Sort comparator for monthly stats:
  * 1. commitment desc
  * 2. currentStreak desc
  * 3. present desc
@@ -158,6 +197,21 @@ export function compareStudentStats(a: StudentMonthStats, b: StudentMonthStats):
   if (b.commitment !== a.commitment) return b.commitment - a.commitment;
   if (b.currentStreak !== a.currentStreak) return b.currentStreak - a.currentStreak;
   if (b.present !== a.present) return b.present - a.present;
+  return a.student.name.localeCompare(b.student.name, 'ar');
+}
+
+/**
+ * Sort comparator for All-Time Heroes of Fajr:
+ * 1. total present across all months desc
+ * 2. overall commitment % desc
+ * 3. bestStreak desc (then currentStreak desc)
+ * 4. student name asc (Arabic)
+ */
+export function compareAllTimeHeroesStats(a: StudentMonthStats, b: StudentMonthStats): number {
+  if (b.present !== a.present) return b.present - a.present;
+  if (b.commitment !== a.commitment) return b.commitment - a.commitment;
+  if (b.bestStreak !== a.bestStreak) return b.bestStreak - a.bestStreak;
+  if (b.currentStreak !== a.currentStreak) return b.currentStreak - a.currentStreak;
   return a.student.name.localeCompare(b.student.name, 'ar');
 }
 
@@ -171,6 +225,16 @@ export function getRankedMonthStats(
   return students
     .map((s) => calculateStudentMonthStats(s, index, year, monthIndex, referenceDate))
     .sort(compareStudentStats);
+}
+
+export function getRankedAllTimeStats(
+  students: Student[],
+  index: Map<number, Map<string, 1 | 2 | 3>>,
+  referenceDate: Date = getTodayDate()
+): StudentMonthStats[] {
+  return students
+    .map((s) => calculateStudentAllTimeStats(s, index, referenceDate))
+    .sort(compareAllTimeHeroesStats);
 }
 
 export function getNextCycledStatus(current: AttendanceStatusValue): AttendanceStatusValue {

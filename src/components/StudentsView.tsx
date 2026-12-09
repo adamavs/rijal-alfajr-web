@@ -1,14 +1,11 @@
 import React, { useMemo, useState } from 'react';
 import { Flame, Pencil, Phone, Search, StickyNote, Trash2, UserPlus, Users } from 'lucide-react';
 import { Student } from '../types';
-import { formatArabicMonthYear } from '../utils/dates';
-import { calculateStudentMonthStats, getArabicFirstLetter } from '../utils/stats';
+import { calculateStudentAllTimeStats, getArabicFirstLetter } from '../utils/stats';
 
 interface StudentsViewProps {
   students: Student[];
   attendanceIndex: Map<number, Map<string, 1 | 2 | 3>>;
-  year: number;
-  monthIndex: number;
   todayReferenceDate: Date;
   onAddStudent: () => void;
   onEditStudent: (student: Student) => void;
@@ -18,15 +15,12 @@ interface StudentsViewProps {
 export const StudentsView: React.FC<StudentsViewProps> = ({
   students,
   attendanceIndex,
-  year,
-  monthIndex,
   todayReferenceDate,
   onAddStudent,
   onEditStudent,
   onDeleteStudent,
 }) => {
   const [query, setQuery] = useState('');
-  const monthLabel = useMemo(() => formatArabicMonthYear(year, monthIndex), [year, monthIndex]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -68,7 +62,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
               <strong className="font-display tabular-nums" style={{ color: 'var(--text)' }}>
                 {students.length}
               </strong>{' '}
-              طالب · ملخص شهر {monthLabel}
+              طالب · ملخص شامل لجميع الشهور
             </p>
           </div>
         </div>
@@ -138,11 +132,9 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
       ) : (
         <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
           {filtered.map((student) => {
-            const stats = calculateStudentMonthStats(
+            const stats = calculateStudentAllTimeStats(
               student,
               attendanceIndex,
-              year,
-              monthIndex,
               todayReferenceDate
             );
 

@@ -34,7 +34,11 @@ import {
   exportMonthlyCsv,
   shareOrCopyReport,
 } from './utils/reports';
-import { exportAllMosquesExcel, exportMonthlyExcel } from './utils/excelExport';
+import {
+  ExcelExportScope,
+  exportAllMosquesExcel,
+  exportMonthlyExcel,
+} from './utils/excelExport';
 import {
   buildFinalImportState,
   ExcelImportOptions,
@@ -902,20 +906,24 @@ export default function App() {
     }
   }, [data.students, data.attendance, todayDate, activeMosque?.name, showToast]);
 
-  const handleExportExcel = useCallback(async () => {
-    try {
-      const filename = await exportMonthlyExcel(
-        data.students,
-        data.attendance,
-        selectedYear,
-        selectedMonth,
-        activeMosque?.name
-      );
-      showToast(`تم تصدير ملف الإكسل (${filename}) بنجاح.`, 'success');
-    } catch {
-      showToast('حدث خطأ أثناء إنشاء ملف الإكسل.', 'error');
-    }
-  }, [data.students, data.attendance, selectedYear, selectedMonth, activeMosque?.name, showToast]);
+  const handleExportExcel = useCallback(
+    async (scope: ExcelExportScope = 'all') => {
+      try {
+        const filename = await exportMonthlyExcel(
+          data.students,
+          data.attendance,
+          selectedYear,
+          selectedMonth,
+          activeMosque?.name,
+          scope
+        );
+        showToast(`تم تصدير ملف الإكسل (${filename}) بنجاح.`, 'success');
+      } catch {
+        showToast('حدث خطأ أثناء إنشاء ملف الإكسل.', 'error');
+      }
+    },
+    [data.students, data.attendance, selectedYear, selectedMonth, activeMosque?.name, showToast]
+  );
 
   const handleExportAllMosquesExcel = useCallback(async () => {
     setIsExportingAllExcel(true);
@@ -1338,11 +1346,7 @@ export default function App() {
             <LeaderboardView
               students={data.students}
               attendanceIndex={attendanceIndex}
-              year={selectedYear}
-              monthIndex={selectedMonth}
               todayReferenceDate={todayDate}
-              onPrevMonth={handlePrevMonth}
-              onNextMonth={handleNextMonth}
             />
           )}
 
@@ -1350,8 +1354,6 @@ export default function App() {
             <StudentsView
               students={data.students}
               attendanceIndex={attendanceIndex}
-              year={selectedYear}
-              monthIndex={selectedMonth}
               todayReferenceDate={todayDate}
               onAddStudent={handleOpenAddStudent}
               onEditStudent={handleOpenEditStudent}

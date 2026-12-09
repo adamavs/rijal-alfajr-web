@@ -1,17 +1,12 @@
 import React, { useMemo } from 'react';
-import { Award, ChevronLeft, ChevronRight, Flame, Medal, Trophy } from 'lucide-react';
+import { Award, Flame, Medal, Trophy } from 'lucide-react';
 import { Student } from '../types';
-import { formatArabicMonthYear } from '../utils/dates';
-import { getArabicFirstLetter, getRankedMonthStats } from '../utils/stats';
+import { getArabicFirstLetter, getRankedAllTimeStats } from '../utils/stats';
 
 interface LeaderboardViewProps {
   students: Student[];
   attendanceIndex: Map<number, Map<string, 1 | 2 | 3>>;
-  year: number;
-  monthIndex: number;
   todayReferenceDate: Date;
-  onPrevMonth: () => void;
-  onNextMonth: () => void;
 }
 
 const PODIUM_STYLES = [
@@ -38,20 +33,14 @@ const PODIUM_STYLES = [
 export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
   students,
   attendanceIndex,
-  year,
-  monthIndex,
   todayReferenceDate,
-  onPrevMonth,
-  onNextMonth,
 }) => {
-  const monthLabel = useMemo(() => formatArabicMonthYear(year, monthIndex), [year, monthIndex]);
-
   const ranked = useMemo(
-    () => getRankedMonthStats(students, attendanceIndex, year, monthIndex, todayReferenceDate),
-    [students, attendanceIndex, year, monthIndex, todayReferenceDate]
+    () => getRankedAllTimeStats(students, attendanceIndex, todayReferenceDate),
+    [students, attendanceIndex, todayReferenceDate]
   );
 
-  const monthMetrics = useMemo(() => {
+  const overallMetrics = useMemo(() => {
     if (ranked.length === 0) {
       return { avgCommitment: 0, topStreak: 0, totalPresent: 0 };
     }
@@ -72,7 +61,7 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Month Stats Banner */}
+      {/* All-Time Stats Banner */}
       <section className="fajr-banner-gradient relative overflow-hidden rounded-3xl p-5 text-white shadow-lg sm:p-6">
         <div className="relative z-10 space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -82,55 +71,36 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
               </div>
               <div>
                 <p className="font-display text-xs font-semibold text-[#FFE199]">
-                  إحصائيات ولوحة الشرف
+                  الترتيب الشامل · جميع الشهور
                 </p>
                 <h2 className="font-display text-xl font-extrabold text-white sm:text-2xl">
-                  أبطال الفجر — {monthLabel}
+                  أبطال الفجر
                 </h2>
               </div>
             </div>
-
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={onPrevMonth}
-                aria-label="الشهر السابق"
-                className="flex h-10 w-10 items-center justify-center rounded-xl border border-white/20 bg-white/10 text-white transition-colors hover:bg-white/20"
-              >
-                <ChevronRight className="h-4 w-4" />
-              </button>
-              <button
-                type="button"
-                onClick={onNextMonth}
-                aria-label="الشهر التالي"
-                className="flex h-10 w-10 items-center justify-center rounded-xl border border-white/20 bg-white/10 text-white transition-colors hover:bg-white/20"
-              >
-                <ChevronLeft className="h-4 w-4" />
-              </button>
-            </div>
           </div>
 
-          {/* 3 Key Month Metrics */}
+          {/* 3 Key All-Time Metrics */}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <div className="rounded-2xl border border-white/15 bg-white/10 p-4 backdrop-blur-xs">
               <div className="text-xs text-white/75">متوسط الالتزام</div>
               <div className="font-display tabular-nums mt-1 text-3xl font-extrabold text-[#34D399]">
-                {monthMetrics.avgCommitment}%
+                {overallMetrics.avgCommitment}%
               </div>
             </div>
 
             <div className="rounded-2xl border border-white/15 bg-white/10 p-4 backdrop-blur-xs">
               <div className="text-xs text-white/75">أعلى سلسلة متتالية</div>
               <div className="font-display tabular-nums mt-1 flex items-baseline gap-1.5 text-3xl font-extrabold text-[#F5C249]">
-                <span>{monthMetrics.topStreak}</span>
+                <span>{overallMetrics.topStreak}</span>
                 <span className="text-sm font-semibold text-[#FFE199]">يوم</span>
               </div>
             </div>
 
             <div className="rounded-2xl border border-white/15 bg-white/10 p-4 backdrop-blur-xs">
-              <div className="text-xs text-white/75">إجمالي حضور الشهر</div>
+              <div className="text-xs text-white/75">إجمالي الحضور الشامل</div>
               <div className="font-display tabular-nums mt-1 flex items-baseline gap-1.5 text-3xl font-extrabold text-[#63BCEB]">
-                <span>{monthMetrics.totalPresent}</span>
+                <span>{overallMetrics.totalPresent}</span>
                 <span className="text-sm font-semibold text-white/80">حضور</span>
               </div>
             </div>
@@ -220,7 +190,7 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
                         color: 'var(--text-muted)',
                       }}
                     >
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span>
                           حضور:{' '}
                           <strong
@@ -228,6 +198,16 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
                             style={{ color: 'var(--present)' }}
                           >
                             {item.present}
+                          </strong>
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          غياب:{' '}
+                          <strong
+                            className="font-display tabular-nums"
+                            style={{ color: 'var(--absent)' }}
+                          >
+                            {item.absent}
                           </strong>
                         </span>
                         <span aria-hidden="true">·</span>
