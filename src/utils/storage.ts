@@ -1,4 +1,5 @@
 import {
+  Ambassador,
   AttendanceRecord,
   AttendanceStatus,
   BackupPayload,
@@ -16,6 +17,15 @@ const THEME_STORAGE_KEY = 'rijal_al_fajr_theme';
 export interface AppDataState {
   students: Student[];
   attendance: AttendanceRecord[];
+  ambassadors: Ambassador[];
+}
+
+export function createEmptyAppDataState(): AppDataState {
+  return {
+    students: [],
+    attendance: [],
+    ambassadors: [],
+  };
 }
 
 export function buildBackupPayload(data: AppDataState): BackupPayload {
@@ -37,12 +47,22 @@ export function buildBackupPayload(data: AppDataState): BackupPayload {
         dateKey: a.dateKey,
         status: a.status,
       })),
+    ambassadors: (data.ambassadors ?? []).map((amb) => ({
+      id: amb.id,
+      name: amb.name,
+      ...(typeof amb.studentId === 'number' && Number.isFinite(amb.studentId) && amb.studentId > 0
+        ? { studentId: amb.studentId }
+        : {}),
+      count: Number.isFinite(amb.count) ? Math.max(0, Math.trunc(amb.count)) : 0,
+      note: amb.note ?? '',
+      createdAt: amb.createdAt,
+    })),
   };
 }
 
 export function loadAppData(): AppDataState {
   try {
-    const emptyState: AppDataState = { students: [], attendance: [] };
+    const emptyState = createEmptyAppDataState();
     const hasClearedInitial = localStorage.getItem(CLEARED_INITIAL_KEY) === 'true';
 
     if (!hasClearedInitial) {
@@ -63,7 +83,7 @@ export function loadAppData(): AppDataState {
 
     return emptyState;
   } catch {
-    return { students: [], attendance: [] };
+    return createEmptyAppDataState();
   }
 }
 
@@ -104,18 +124,22 @@ export interface BackupParseResult {
  * Strictly validates & parses an Android/Web JSON backup payload:
  * - Preserves original integer student IDs
  * - Links attendance[].studentId to valid imported student IDs
- * - Ignores invalid studentId, invalid dateKey, or status === 0 / out of range
+ * - Parses optional ambassadors[] and ambassadorLogs[] seamlessly (defaults to [] for legacy JSON files)
  */
 export function validateAndParseBackup(raw: unknown): BackupParseResult {
   if (!raw || typeof raw !== 'object') {
-    return { ok: false, data: { students: [], attendance: [] }, error: 'صيغة ملف النسخة الاحتياطية غير صالحة.' };
+    return {
+      ok: false,
+      data: createEmptyAppDataState(),
+      error: 'صيغة ملف النسخة الاحتياطية غير صالحة.',
+    };
   }
 
   const obj = raw as Record<string, unknown>;
   if (obj.app !== undefined && obj.app !== 'rijal_al_fajr') {
     return {
       ok: false,
-      data: { students: [], attendance: [] },
+      data: createEmptyAppDataState(),
       error: 'هذا الملف لا يخص تطبيق رجال الفجر.',
     };
   }
@@ -123,7 +147,7 @@ export function validateAndParseBackup(raw: unknown): BackupParseResult {
   if (!Array.isArray(obj.students) || !Array.isArray(obj.attendance)) {
     return {
       ok: false,
-      data: { students: [], attendance: [] },
+      data: createEmptyAppDataState(),
       error: 'ملف النسخة الاحتياطية ناقص ولا يحتوي على قوائم الطلاب والحضور.',
     };
   }
@@ -135,7 +159,8 @@ export function validateAndParseBackup(raw: unknown): BackupParseResult {
   for (const item of obj.students) {
     if (!item || typeof item !== 'object') continue;
     const rec = item as Record<string, unknown>;
-    const id = typeof rec.id === 'number' ? Math.trunc(rec.id) : Number.parseInt(String(rec.id), 10);
+    const id =
+      typeof rec.id === 'number' ? Math.trunc(rec.id) : Number.parseInt(String(rec.id), 10);
     const name = typeof rec.name === 'string' ? rec.name.trim() : '';
     if (!Number.isFinite(id) || id <= 0 || !name || studentIdSet.has(id)) continue;
 
@@ -181,11 +206,76 @@ export function validateAndParseBackup(raw: unknown): BackupParseResult {
     });
   }
 
+  // Optional legacy ambassadorLogs sum map (if importing a backup created before direct count)
+  const legacyLogSumByAmbId = new Map<number, number>();
+  if (Array.isArray(obj.ambassadorLogs)) {
+    for (const item of obj.ambassadorLogs) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const ambassadorId =
+        typeof rec.ambassadorId === 'number'
+          ? Math.trunc(rec.ambassadorId)
+          : Number.parseInt(String(rec.ambassadorId), 10);
+      const c =
+        typeof rec.count === 'number'
+          ? Math.trunc(rec.count)
+          : Number.parseInt(String(rec.count), 10);
+      if (Number.isFinite(ambassadorId) && ambassadorId > 0 && Number.isFinite(c) && c > 0) {
+        legacyLogSumByAmbId.set(ambassadorId, (legacyLogSumByAmbId.get(ambassadorId) ?? 0) + c);
+      }
+    }
+  }
+
+  // Optional ambassadors (defaults cleanly to [] for older JSON files)
+  const ambassadorIdSet = new Set<number>();
+  const ambassadors: Ambassador[] = [];
+  if (Array.isArray(obj.ambassadors)) {
+    for (const item of obj.ambassadors) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const id =
+        typeof rec.id === 'number' ? Math.trunc(rec.id) : Number.parseInt(String(rec.id), 10);
+      const name = typeof rec.name === 'string' ? rec.name.trim() : '';
+      if (!Number.isFinite(id) || id <= 0 || !name || ambassadorIdSet.has(id)) continue;
+
+      const rawStudentId =
+        typeof rec.studentId === 'number'
+          ? Math.trunc(rec.studentId)
+          : rec.studentId !== undefined && rec.studentId !== null && rec.studentId !== ''
+          ? Number.parseInt(String(rec.studentId), 10)
+          : NaN;
+
+      const hasExplicitCount = rec.count !== undefined && rec.count !== null && rec.count !== '';
+      const parsedCount = hasExplicitCount
+        ? typeof rec.count === 'number'
+          ? Math.trunc(rec.count)
+          : Number.parseInt(String(rec.count), 10)
+        : legacyLogSumByAmbId.get(id) ?? 0;
+      const safeCount = Number.isFinite(parsedCount) && parsedCount > 0 ? parsedCount : 0;
+
+      ambassadorIdSet.add(id);
+      ambassadors.push({
+        id,
+        name,
+        ...(Number.isFinite(rawStudentId) && rawStudentId > 0
+          ? { studentId: rawStudentId }
+          : {}),
+        count: safeCount,
+        note: typeof rec.note === 'string' ? rec.note.trim() : '',
+        createdAt:
+          typeof rec.createdAt === 'number' && Number.isFinite(rec.createdAt)
+            ? rec.createdAt
+            : now,
+      });
+    }
+  }
+
   return {
     ok: true,
     data: {
       students,
       attendance: Array.from(attendanceMap.values()),
+      ambassadors,
     },
   };
 }

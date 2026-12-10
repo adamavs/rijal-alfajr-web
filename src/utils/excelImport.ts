@@ -1,5 +1,6 @@
 import * as XLSX from 'xlsx';
 import {
+  Ambassador,
   AttendanceRecord,
   AttendanceStatus,
   RecordedStatusValue,
@@ -48,6 +49,14 @@ export interface ParsedExcelStudentRow {
   days: Map<number, ParsedDayCell>;
 }
 
+export interface ParsedExcelAmbassadorRow {
+  name: string;
+  normalizedName: string;
+  extraNotes: string[];
+  sheetName: string;
+  count: number;
+}
+
 export interface ParsedExcelWorkbook {
   fileName: string;
   sheetNamesUsed: string[];
@@ -60,6 +69,8 @@ export interface ParsedExcelWorkbook {
   detectedLastDay: number;
   maxDayColumn: number;
   mergedCellsExpanded: number;
+  ambassadorSheetName: string | null;
+  ambassadorRows: ParsedExcelAmbassadorRow[];
 }
 
 export interface ExcelImportOptions {
@@ -81,6 +92,13 @@ export interface PreparedExcelStudent {
   dayStatuses: Map<number, RecordedStatusValue>;
 }
 
+export interface PreparedExcelAmbassador {
+  name: string;
+  normalizedName: string;
+  note: string;
+  count: number;
+}
+
 export interface ExcelPreviewSummary {
   students: PreparedExcelStudent[];
   totalStudents: number;
@@ -98,6 +116,9 @@ export interface ExcelPreviewSummary {
   isNamesOnly: boolean;
   hasExplicitDates: boolean;
   dayNumberToDateKey: Map<number, string>;
+  ambassadors: PreparedExcelAmbassador[];
+  ambassadorCount: number;
+  ambassadorTotalInvitees: number;
 }
 
 export interface MergedImportResult {
@@ -107,6 +128,9 @@ export interface MergedImportResult {
   addedStudentsCount: number;
   updatedStudentsCount: number;
   importedRecordsCount: number;
+  affectedAmbassadors: Ambassador[];
+  addedAmbassadorsCount: number;
+  updatedAmbassadorsCount: number;
 }
 
 // ============================================================================
@@ -215,7 +239,12 @@ function extractGridCell(cell: XLSX.CellObject | undefined): GridCell {
 
 function isIgnoredSheetName(sheetName: string): boolean {
   const norm = normalizeText(sheetName);
-  return norm.includes('الهيكل العام') || norm.includes('سفير الفجر');
+  return norm.includes('الهيكل العام');
+}
+
+function isAmbassadorSheetName(sheetName: string): boolean {
+  const norm = normalizeText(sheetName);
+  return norm.includes('سفير الفجر') || norm.includes('سفراء الفجر');
 }
 
 function detectCompetitionBranchFromSheetName(
@@ -1288,6 +1317,166 @@ function parseSingleWorksheet(
   };
 }
 
+function parsePositiveInviteeCount(rawText: string): number {
+  const norm = normalizeText(rawText);
+  if (!norm) return 0;
+  // Accept pure integer like "3" or "15" or "3 مدعوين" / "5 نقاط"
+  const match = norm.match(
+    /^(\d{1,5})(?:\s*(?:مصل|مصلي|مصليا|مدعو|مدعوين|مدعوون|صديق|اصدقاء|شخص|اشخاص|نفر|نقطه|نقاط))?$/
+  );
+  if (!match) return 0;
+  const val = Number.parseInt(match[1], 10);
+  if (!Number.isFinite(val) || val <= 0 || val > 99999) return 0;
+  return val;
+}
+
+function isAmbassadorTotalCountHeader(rawHeader: string): boolean {
+  const norm = normalizeHeaderText(rawHeader);
+  if (!norm) return false;
+  if (norm.includes('تسلسل') || norm === 'م' || norm === 'ت' || norm === 'الرقم') return false;
+  if (isPhoneHeader(norm) || isAgeHeader(norm)) return false;
+  const keywords = [
+    'نقاط',
+    'النقاط',
+    'مدعو',
+    'المدعوين',
+    'المدعوون',
+    'مجموع',
+    'المجموع',
+    'اجمالي',
+    'الاجمالي',
+    'العدد',
+    'عدد',
+    'الاصدقاء',
+    'المصلين',
+    'الاشخاص',
+    'الرصيد',
+    'points',
+    'total',
+    'count',
+  ];
+  return keywords.some((kw) => norm === kw || norm.includes(kw));
+}
+
+function parseAmbassadorWorksheet(
+  sheet: XLSX.WorkSheet,
+  sheetName: string
+): ParsedExcelAmbassadorRow[] | null {
+  const { grid, merges } = buildWorksheetGrid(sheet);
+  if (grid.length === 0) return null;
+
+  const header = detectHeaderInfo(grid, merges);
+  let headerRowIndex = header?.headerRowIndex ?? -1;
+  let nameCol = header?.nameCol ?? -1;
+  const extraCols = header?.extraCols ?? [];
+  const dayCols = header?.dayCols ?? [];
+  const dayColSet = new Set<number>(dayCols.map((d) => d.col));
+
+  // Fallback for simple headerless 2-column ambassador sheets (e.g. Name | Count)
+  if (nameCol === -1) {
+    const inferred = inferNameColumnFromData(grid, -1, []);
+    if (!inferred) return null;
+    nameCol = inferred.nameCol;
+    headerRowIndex = -1;
+  }
+
+  // Find explicit total/points column(s) in header row (or row right above it)
+  let explicitTotalCol: number | null = null;
+  if (headerRowIndex >= 0) {
+    const row = grid[headerRowIndex] ?? [];
+    const prevRow = headerRowIndex > 0 ? grid[headerRowIndex - 1] : null;
+    const colCount = Math.max(row.length, prevRow?.length ?? 0);
+    for (let c = 0; c < colCount; c++) {
+      if (c === nameCol || dayColSet.has(c)) continue;
+      const cellText = row[c]?.text || prevRow?.[c]?.text || '';
+      if (isAmbassadorTotalCountHeader(cellText)) {
+        explicitTotalCol = c;
+        break;
+      }
+    }
+  }
+
+  // If neither day columns nor an explicit total column exist, infer numeric columns after nameCol
+  const fallbackNumericCols: number[] = [];
+  if (dayCols.length === 0 && explicitTotalCol === null) {
+    const dataStart = headerRowIndex + 1;
+    const dataEnd = Math.min(grid.length, dataStart + 30);
+    let maxCols = 0;
+    for (let r = dataStart; r < dataEnd; r++) {
+      if (grid[r] && grid[r].length > maxCols) maxCols = grid[r].length;
+    }
+    const skipColSet = new Set<number>([
+      nameCol,
+      ...(header?.phoneCol !== null && header?.phoneCol !== undefined ? [header.phoneCol] : []),
+      ...(header?.ageCol !== null && header?.ageCol !== undefined ? [header.ageCol] : []),
+      ...extraCols.map((e) => e.col),
+    ]);
+
+    for (let c = nameCol + 1; c < maxCols; c++) {
+      if (skipColSet.has(c)) continue;
+      let numericHits = 0;
+      for (let r = dataStart; r < dataEnd; r++) {
+        if (parsePositiveInviteeCount(grid[r]?.[c]?.text ?? '') > 0) {
+          numericHits++;
+        }
+      }
+      if (numericHits > 0) {
+        fallbackNumericCols.push(c);
+      }
+    }
+  }
+
+  const rows: ParsedExcelAmbassadorRow[] = [];
+
+  for (let r = headerRowIndex + 1; r < grid.length; r++) {
+    const row = grid[r];
+    if (!row) continue;
+
+    const rawName = row[nameCol]?.text ?? '';
+    if (isSummaryOrInvalidStudentName(rawName)) continue;
+
+    const name = cleanDisplayName(rawName);
+    const normalizedName = normalizeText(name);
+    const extraNotes: string[] = [];
+
+    for (const extra of extraCols) {
+      const val = cleanDisplayName(row[extra.col]?.text ?? '');
+      if (!val || val === '-' || val === '—') continue;
+      extraNotes.push(extra.prefix ? `${extra.prefix}: ${val}` : val);
+    }
+
+    let totalCount = 0;
+
+    if (dayCols.length > 0) {
+      let daySum = 0;
+      for (const { col } of dayCols) {
+        daySum += parsePositiveInviteeCount(row[col]?.text ?? '');
+      }
+      if (daySum > 0) {
+        totalCount = daySum;
+      } else if (explicitTotalCol !== null) {
+        totalCount = parsePositiveInviteeCount(row[explicitTotalCol]?.text ?? '');
+      }
+    } else if (explicitTotalCol !== null) {
+      totalCount = parsePositiveInviteeCount(row[explicitTotalCol]?.text ?? '');
+    } else if (fallbackNumericCols.length > 0) {
+      for (const col of fallbackNumericCols) {
+        totalCount += parsePositiveInviteeCount(row[col]?.text ?? '');
+      }
+    }
+
+    rows.push({
+      name,
+      normalizedName,
+      extraNotes,
+      sheetName,
+      count: totalCount,
+    });
+  }
+
+  return rows.length > 0 ? rows : null;
+}
+
 // ============================================================================
 // Public Entry Point: Parse Excel Workbook File
 // ============================================================================
@@ -1305,7 +1494,7 @@ export async function parseExcelWorkbook(file: File): Promise<ParsedExcelWorkboo
     throw new Error('ملف الإكسل لا يحتوي على أي أوراق عمل.');
   }
 
-  // Ignore ONLY administrative sheets ("الهيكل العام", "سفير الفجر") and scan all remaining sheets
+  // Ignore ONLY administrative sheet ("الهيكل العام"); parse "سفير الفجر" separately if present
   const candidateSheets = workbook.SheetNames.filter((name) => !isIgnoredSheetName(name));
 
   const allRows: ParsedExcelStudentRow[] = [];
@@ -1317,6 +1506,9 @@ export async function parseExcelWorkbook(file: File): Promise<ParsedExcelWorkboo
   let mergedCellsExpanded = 0;
   let firstRowDiagnostic = '';
 
+  const ambassadorRows: ParsedExcelAmbassadorRow[] = [];
+  let ambassadorSheetName: string | null = null;
+
   for (const sheetName of candidateSheets) {
     const sheet = workbook.Sheets[sheetName];
     if (!sheet) continue;
@@ -1324,6 +1516,18 @@ export async function parseExcelWorkbook(file: File): Promise<ParsedExcelWorkboo
     if (!firstRowDiagnostic) {
       const { grid } = buildWorksheetGrid(sheet);
       firstRowDiagnostic = getFirstNonEmptyRowPreview(grid);
+    }
+
+    if (isAmbassadorSheetName(sheetName)) {
+      const ambRows = parseAmbassadorWorksheet(sheet, sheetName);
+      if (ambRows && ambRows.length > 0) {
+        ambassadorSheetName = ambassadorSheetName
+          ? `${ambassadorSheetName}، ${sheetName}`
+          : sheetName;
+        sheetNamesUsed.push(sheetName);
+        ambassadorRows.push(...ambRows);
+      }
+      continue;
     }
 
     const sheetBranch = detectCompetitionBranchFromSheetName(sheetName);
@@ -1347,7 +1551,7 @@ export async function parseExcelWorkbook(file: File): Promise<ParsedExcelWorkboo
     mergedCellsExpanded += result.mergedCellsExpanded;
   }
 
-  if (allRows.length === 0) {
+  if (allRows.length === 0 && ambassadorRows.length === 0) {
     const sheetsSummary = workbook.SheetNames.join('، ');
     const headerHint = firstRowDiagnostic ? ` — أول صف مقروء: [${firstRowDiagnostic}]` : '';
     throw new Error(
@@ -1385,6 +1589,8 @@ export async function parseExcelWorkbook(file: File): Promise<ParsedExcelWorkboo
     detectedLastDay: safeDetectedLast,
     maxDayColumn,
     mergedCellsExpanded,
+    ambassadorSheetName,
+    ambassadorRows,
   };
 }
 
@@ -1425,8 +1631,8 @@ function buildStudentNote(branchLabel: string, extraNotes: string[]): string {
   return uniqueParts.join(' - ');
 }
 
-function resolveDayNumberToDateKeyMap(
-  parsed: ParsedExcelWorkbook,
+function resolveDayColumnsToDateKeyMap(
+  dayColumns: ExcelDayColumnMeta[],
   startDateKeyInput: string,
   clampedLastDay: number
 ): Map<number, string> {
@@ -1435,7 +1641,7 @@ function resolveDayNumberToDateKeyMap(
 
   const startDate = parseDateKey(startDateKeyInput) ?? new Date(2026, 10, 29);
   const colMetaByDay = new Map<number, ExcelDayColumnMeta>();
-  for (const c of parsed.dayColumns) {
+  for (const c of dayColumns) {
     colMetaByDay.set(c.dayNumber, c);
   }
 
@@ -1481,15 +1687,13 @@ export function buildExcelPreview(
     ? 0
     : Math.max(1, Math.min(Math.trunc(options.lastRecordedDay || 1), parsed.maxDayColumn));
 
-  const dayNumberToDateKey = resolveDayNumberToDateKeyMap(
-    parsed,
+  const dayNumberToDateKey = resolveDayColumnsToDateKeyMap(
+    parsed.dayColumns,
     options.startDateKey,
     clampedLastDay
   );
 
-  const resolvedDates = Array.from(dayNumberToDateKey.values()).sort((a, b) =>
-    a.localeCompare(b)
-  );
+  const resolvedDates = Array.from(dayNumberToDateKey.values()).sort((a, b) => a.localeCompare(b));
   const startDateKey = resolvedDates[0] ?? options.startDateKey;
   const endDateKey =
     resolvedDates.length > 0 ? resolvedDates[resolvedDates.length - 1] : options.startDateKey;
@@ -1556,6 +1760,39 @@ export function buildExcelPreview(
     }
   }
 
+  // Prepare Ambassadors from "سفير الفجر" sheet (if present)
+  const ambassadors: PreparedExcelAmbassador[] = [];
+  const ambNameIndex = new Map<string, number>();
+
+  for (const row of parsed.ambassadorRows) {
+    const existingIdx = options.mergeDuplicates ? ambNameIndex.get(row.normalizedName) : undefined;
+    if (existingIdx !== undefined) {
+      const target = ambassadors[existingIdx];
+      if (row.extraNotes.length > 0) {
+        const parts = target.note ? target.note.split(' - ') : [];
+        for (const extra of row.extraNotes) {
+          if (extra && !parts.includes(extra)) parts.push(extra);
+        }
+        target.note = parts.join(' - ');
+      }
+      target.count += Math.max(0, Math.trunc(row.count));
+    } else {
+      const preparedAmb: PreparedExcelAmbassador = {
+        name: row.name,
+        normalizedName: row.normalizedName,
+        note: buildStudentNote('', row.extraNotes),
+        count: Math.max(0, Math.trunc(row.count)),
+      };
+      const idx = ambassadors.length;
+      ambassadors.push(preparedAmb);
+      if (options.mergeDuplicates) {
+        ambNameIndex.set(row.normalizedName, idx);
+      }
+    }
+  }
+
+  const ambassadorTotalInvitees = ambassadors.reduce((sum, amb) => sum + amb.count, 0);
+
   let under18Count = 0;
   let over18Count = 0;
   let generalCount = 0;
@@ -1592,6 +1829,9 @@ export function buildExcelPreview(
     isNamesOnly: parsed.isNamesOnly,
     hasExplicitDates: parsed.hasExplicitDates,
     dayNumberToDateKey,
+    ambassadors,
+    ambassadorCount: ambassadors.length,
+    ambassadorTotalInvitees,
   };
 }
 
@@ -1611,6 +1851,7 @@ export function buildFinalImportState(
     const newStudents: Student[] = [];
     const newAttendance: AttendanceRecord[] = [];
     const affectedDates = new Set<string>();
+    const studentIdByNormName = new Map<string, number>();
 
     preview.students.forEach((item, idx) => {
       const id = idx + 1;
@@ -1621,6 +1862,9 @@ export function buildFinalImportState(
         note: item.note,
         createdAt: now + idx,
       });
+      if (!studentIdByNormName.has(item.normalizedName)) {
+        studentIdByNormName.set(item.normalizedName, id);
+      }
 
       for (const [dayNum, status] of item.dayStatuses.entries()) {
         const dateKey = dayToDateKey.get(dayNum);
@@ -1634,20 +1878,45 @@ export function buildFinalImportState(
       }
     });
 
+    // Replace ambassadors if workbook included a سفير الفجر sheet; otherwise preserve existing ones
+    const hasImportedAmbassadors = preview.ambassadors.length > 0;
+    const finalAmbassadors: Ambassador[] = hasImportedAmbassadors
+      ? []
+      : (existingState.ambassadors ?? []).map((a) => ({ ...a }));
+
+    if (hasImportedAmbassadors) {
+      preview.ambassadors.forEach((item, idx) => {
+        const id = idx + 1;
+        const matchedStudentId = studentIdByNormName.get(item.normalizedName);
+        finalAmbassadors.push({
+          id,
+          name: item.name,
+          ...(matchedStudentId !== undefined ? { studentId: matchedStudentId } : {}),
+          count: Math.max(0, Math.trunc(item.count)),
+          note: item.note,
+          createdAt: now + idx,
+        });
+      });
+    }
+
     return {
       nextState: {
         students: newStudents,
         attendance: newAttendance,
+        ambassadors: finalAmbassadors,
       },
       affectedStudents: newStudents,
       affectedDateKeys: Array.from(affectedDates),
       addedStudentsCount: newStudents.length,
       updatedStudentsCount: 0,
       importedRecordsCount: newAttendance.length,
+      affectedAmbassadors: hasImportedAmbassadors ? finalAmbassadors : [],
+      addedAmbassadorsCount: hasImportedAmbassadors ? finalAmbassadors.length : 0,
+      updatedAmbassadorsCount: 0,
     };
   }
 
-  // MERGE MODE: keep all existing students & unaffected attendance records
+  // MERGE MODE: keep all existing students, attendance, ambassadors & ambassadorLogs
   const mergedStudents: Student[] = existingState.students.map((s) => ({ ...s }));
   let nextId = mergedStudents.reduce((max, s) => (s.id > max ? s.id : max), 0) + 1;
 
@@ -1760,15 +2029,75 @@ export function buildFinalImportState(
     }
   }
 
+  // Merge Ambassadors (direct total count)
+  const mergedAmbassadors: Ambassador[] = (existingState.ambassadors ?? []).map((a) => ({ ...a }));
+  let nextAmbId = mergedAmbassadors.reduce((max, a) => (a.id > max ? a.id : max), 0) + 1;
+  const existingAmbByName = new Map<string, number>();
+  mergedAmbassadors.forEach((a, idx) => {
+    const norm = normalizeText(a.name);
+    if (!existingAmbByName.has(norm)) existingAmbByName.set(norm, idx);
+  });
+
+  const affectedAmbassadorsMap = new Map<number, Ambassador>();
+  let addedAmbassadorsCount = 0;
+  let updatedAmbassadorsCount = 0;
+
+  for (const item of preview.ambassadors) {
+    const matchedAmbIdx = existingAmbByName.get(item.normalizedName);
+    const matchedStudentIdx = existingByName.get(item.normalizedName);
+    const matchedStudentId =
+      matchedStudentIdx !== undefined ? mergedStudents[matchedStudentIdx].id : undefined;
+
+    if (matchedAmbIdx !== undefined) {
+      const existingAmb = mergedAmbassadors[matchedAmbIdx];
+      let changed = false;
+      if (!existingAmb.studentId && matchedStudentId !== undefined) {
+        existingAmb.studentId = matchedStudentId;
+        changed = true;
+      }
+      if (!existingAmb.note && item.note) {
+        existingAmb.note = item.note;
+        changed = true;
+      }
+      if (item.count > 0 && existingAmb.count !== item.count) {
+        existingAmb.count = Math.max(0, Math.trunc(item.count));
+        changed = true;
+      }
+      if (changed) {
+        affectedAmbassadorsMap.set(existingAmb.id, existingAmb);
+        updatedAmbassadorsCount++;
+      }
+    } else {
+      const resolvedAmbId = nextAmbId++;
+      const createdAmb: Ambassador = {
+        id: resolvedAmbId,
+        name: item.name,
+        ...(matchedStudentId !== undefined ? { studentId: matchedStudentId } : {}),
+        count: Math.max(0, Math.trunc(item.count)),
+        note: item.note,
+        createdAt: now + addedAmbassadorsCount,
+      };
+      const newIdx = mergedAmbassadors.length;
+      mergedAmbassadors.push(createdAmb);
+      affectedAmbassadorsMap.set(createdAmb.id, createdAmb);
+      existingAmbByName.set(item.normalizedName, newIdx);
+      addedAmbassadorsCount++;
+    }
+  }
+
   return {
     nextState: {
       students: mergedStudents,
       attendance: Array.from(attendanceMap.values()),
+      ambassadors: mergedAmbassadors,
     },
     affectedStudents: Array.from(affectedStudentsMap.values()),
     affectedDateKeys: Array.from(affectedDates),
     addedStudentsCount,
     updatedStudentsCount,
     importedRecordsCount,
+    affectedAmbassadors: Array.from(affectedAmbassadorsMap.values()),
+    addedAmbassadorsCount,
+    updatedAmbassadorsCount,
   };
 }

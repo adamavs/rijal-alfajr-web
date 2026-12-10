@@ -12,6 +12,7 @@ import {
   Minus,
   Plus,
   RefreshCw,
+  Star,
   Users,
   X,
 } from 'lucide-react';
@@ -117,7 +118,7 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
   };
 
   const handleConfirmClick = async () => {
-    if (isImporting || preview.totalStudents === 0) return;
+    if (isImporting || (preview.totalStudents === 0 && preview.ambassadorCount === 0)) return;
     await onConfirm(preview, options);
   };
 
@@ -357,6 +358,28 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
               </div>
             )}
 
+            {preview.ambassadorCount > 0 && (
+              <div
+                className="flex items-start gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed"
+                style={{
+                  backgroundColor: 'var(--gold-container)',
+                  borderColor: 'var(--gold)',
+                  color: 'var(--on-gold-container)',
+                }}
+              >
+                <Star className="mt-0.5 h-4 w-4 shrink-0 fill-current" />
+                <span>
+                  <strong className="font-display font-extrabold">سفير الفجر:</strong> تم اكتشاف{' '}
+                  <strong className="font-display tabular-nums">{preview.ambassadorCount}</strong>{' '}
+                  سفير بإجمالي{' '}
+                  <strong className="font-display tabular-nums">
+                    {preview.ambassadorTotalInvitees}
+                  </strong>{' '}
+                  مدعو سيتم استيرادهم تلقائياً.
+                </span>
+              </div>
+            )}
+
             {parsedWorkbook.mergedCellsExpanded > 0 && (
               <div
                 className="flex items-center gap-2 rounded-xl px-3 py-2 text-xs"
@@ -377,7 +400,7 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
             )}
           </section>
 
-          {/* 2. Date of Day 1 & Last Recorded Day (shown when day columns exist) */}
+          {/* 2. Date of Day 1 & Last Recorded Day (shown only when attendance day columns exist) */}
           {!parsedWorkbook.isNamesOnly && (
             <section className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div
@@ -430,80 +453,82 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
                 </p>
               </div>
 
-              <div
-                className="rounded-2xl border p-3.5"
-                style={{
-                  backgroundColor: 'var(--card-elevated)',
-                  borderColor: 'var(--border-subtle)',
-                }}
-              >
-                <label
-                  htmlFor="excel-last-day"
-                  className="font-display mb-2 flex items-center justify-between gap-2 text-xs font-bold"
-                  style={{ color: 'var(--text)' }}
+              {!parsedWorkbook.isNamesOnly && (
+                <div
+                  className="rounded-2xl border p-3.5"
+                  style={{
+                    backgroundColor: 'var(--card-elevated)',
+                    borderColor: 'var(--border-subtle)',
+                  }}
                 >
-                  <span>آخر يوم مرصود</span>
-                  <span className="text-[11px] font-normal" style={{ color: 'var(--text-muted)' }}>
-                    (من 1 إلى {parsedWorkbook.maxDayColumn})
-                  </span>
-                </label>
-
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={isImporting || lastRecordedDay <= 1}
-                    onClick={() => setLastRecordedDay((d) => clampDay(d - 1))}
-                    aria-label="تقليل آخر يوم مرصود"
-                    className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border transition-transform active:scale-95 disabled:opacity-40"
-                    style={{
-                      backgroundColor: 'var(--surface)',
-                      borderColor: 'var(--border)',
-                      color: 'var(--text)',
-                    }}
+                  <label
+                    htmlFor="excel-last-day"
+                    className="font-display mb-2 flex items-center justify-between gap-2 text-xs font-bold"
+                    style={{ color: 'var(--text)' }}
                   >
-                    <Minus className="h-4 w-4" />
-                  </button>
+                    <span>آخر يوم مرصود</span>
+                    <span className="text-[11px] font-normal" style={{ color: 'var(--text-muted)' }}>
+                      (من 1 إلى {parsedWorkbook.maxDayColumn})
+                    </span>
+                  </label>
 
-                  <input
-                    id="excel-last-day"
-                    type="number"
-                    min={1}
-                    max={parsedWorkbook.maxDayColumn}
-                    value={lastRecordedDay}
-                    disabled={isImporting}
-                    onChange={handleLastDayInputChange}
-                    dir="ltr"
-                    className="font-display tabular-nums h-11 min-w-0 flex-1 rounded-xl border px-3 text-center text-base font-extrabold outline-none focus:ring-2"
-                    style={{
-                      backgroundColor: 'var(--surface)',
-                      borderColor: 'var(--border)',
-                      color: 'var(--text)',
-                    }}
-                  />
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={isImporting || lastRecordedDay <= 1}
+                      onClick={() => setLastRecordedDay((d) => clampDay(d - 1))}
+                      aria-label="تقليل آخر يوم مرصود"
+                      className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border transition-transform active:scale-95 disabled:opacity-40"
+                      style={{
+                        backgroundColor: 'var(--surface)',
+                        borderColor: 'var(--border)',
+                        color: 'var(--text)',
+                      }}
+                    >
+                      <Minus className="h-4 w-4" />
+                    </button>
 
-                  <button
-                    type="button"
-                    disabled={isImporting || lastRecordedDay >= parsedWorkbook.maxDayColumn}
-                    onClick={() => setLastRecordedDay((d) => clampDay(d + 1))}
-                    aria-label="زيادة آخر يوم مرصود"
-                    className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border transition-transform active:scale-95 disabled:opacity-40"
-                    style={{
-                      backgroundColor: 'var(--surface)',
-                      borderColor: 'var(--border)',
-                      color: 'var(--text)',
-                    }}
-                  >
-                    <Plus className="h-4 w-4" />
-                  </button>
+                    <input
+                      id="excel-last-day"
+                      type="number"
+                      min={1}
+                      max={parsedWorkbook.maxDayColumn}
+                      value={lastRecordedDay}
+                      disabled={isImporting}
+                      onChange={handleLastDayInputChange}
+                      dir="ltr"
+                      className="font-display tabular-nums h-11 min-w-0 flex-1 rounded-xl border px-3 text-center text-base font-extrabold outline-none focus:ring-2"
+                      style={{
+                        backgroundColor: 'var(--surface)',
+                        borderColor: 'var(--border)',
+                        color: 'var(--text)',
+                      }}
+                    />
+
+                    <button
+                      type="button"
+                      disabled={isImporting || lastRecordedDay >= parsedWorkbook.maxDayColumn}
+                      onClick={() => setLastRecordedDay((d) => clampDay(d + 1))}
+                      aria-label="زيادة آخر يوم مرصود"
+                      className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border transition-transform active:scale-95 disabled:opacity-40"
+                      style={{
+                        backgroundColor: 'var(--surface)',
+                        borderColor: 'var(--border)',
+                        color: 'var(--text)',
+                      }}
+                    >
+                      <Plus className="h-4 w-4" />
+                    </button>
+                  </div>
+
+                  <p className="mt-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    تم اكتشافه تلقائياً:{' '}
+                    <strong className="font-display tabular-nums" style={{ color: 'var(--text)' }}>
+                      يوم {parsedWorkbook.detectedLastDay}
+                    </strong>
+                  </p>
                 </div>
-
-                <p className="mt-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                  تم اكتشافه تلقائياً:{' '}
-                  <strong className="font-display tabular-nums" style={{ color: 'var(--text)' }}>
-                    يوم {parsedWorkbook.detectedLastDay}
-                  </strong>
-                </p>
-              </div>
+              )}
             </section>
           )}
 
@@ -706,7 +731,7 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
 
           <button
             type="button"
-            disabled={isImporting || preview.totalStudents === 0}
+            disabled={isImporting || (preview.totalStudents === 0 && preview.ambassadorCount === 0)}
             onClick={handleConfirmClick}
             className="font-display flex h-12 items-center justify-center gap-2 rounded-xl px-6 text-sm font-extrabold shadow-md transition-transform active:scale-[0.98] disabled:opacity-55"
             style={

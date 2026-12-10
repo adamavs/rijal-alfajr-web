@@ -1,5 +1,11 @@
 import ExcelJS from 'exceljs';
-import { AttendanceRecord, AttendanceStatus, MosqueAggregate, Student } from '../types';
+import {
+  Ambassador,
+  AttendanceRecord,
+  AttendanceStatus,
+  MosqueAggregate,
+  Student,
+} from '../types';
 import {
   formatArabicFullDate,
   formatArabicMonthYear,
@@ -883,6 +889,117 @@ export async function exportAllMosquesExcel(
     type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   });
   const filename = `rijal_al_fajr_all_mosques_${year}_${monthNumber}.xlsx`;
+  triggerFileDownload(blob, filename);
+  return filename;
+}
+
+/**
+ * Standalone single-sheet RTL Excel (.xlsx) export for Ambassadors (سفير الفجر).
+ * Strictly horizontal RTL with NO freeze panes:
+ * Columns: م | اسم السفير | الملاحظة | مجموع المدعوين + bottom totals row.
+ */
+export async function exportAmbassadorsExcel(
+  ambassadors: Ambassador[],
+  mosqueName?: string | null
+): Promise<string> {
+  const today = getTodayDate();
+  const todayKey = toDateKey(today);
+  const exportDateLabel = formatArabicFullDate(today);
+  const mosqueLabel = mosqueName?.trim() || 'رجال الفجر';
+
+  const ranked = [...ambassadors]
+    .map((amb) => ({
+      amb,
+      count:
+        typeof amb.count === 'number' && Number.isFinite(amb.count)
+          ? Math.max(0, Math.trunc(amb.count))
+          : 0,
+    }))
+    .sort((a, b) => {
+      if (b.count !== a.count) return b.count - a.count;
+      return a.amb.name.localeCompare(b.amb.name, 'ar');
+    });
+
+  const grandTotal = ranked.reduce((s, r) => s + r.count, 0);
+
+  const mainTitle = `كشف سفراء الفجر - ${mosqueLabel}`;
+  const metaLine = `تاريخ التصدير: ${exportDateLabel}  |  عدد السفراء: ${ranked.length}  |  إجمالي المدعوين: ${grandTotal}`;
+
+  const workbook = new ExcelJS.Workbook();
+  workbook.creator = 'رجال الفجر';
+  workbook.created = new Date();
+
+  const sheet = workbook.addWorksheet('سفير الفجر', {
+    views: [{ rightToLeft: true }],
+    pageSetup: PRINT_PAGE_SETUP,
+  });
+
+  const sheetHeaders = ['م', 'اسم السفير', 'الملاحظة', 'مجموع المدعوين'];
+
+  applyBannerRows(sheet, sheetHeaders.length, mainTitle, metaLine);
+
+  const headerRow = sheet.getRow(3);
+  headerRow.values = sheetHeaders;
+  headerRow.height = 32;
+  headerRow.eachCell((cell) => {
+    cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF102A52' } };
+    cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+    cell.border = THIN_BORDER;
+  });
+
+  let maxNameLen = 'اسم السفير'.length;
+  let maxNoteLen = 'الملاحظة'.length;
+
+  ranked.forEach((item, idx) => {
+    const note = item.amb.note ?? '';
+    if (item.amb.name.length > maxNameLen) maxNameLen = item.amb.name.length;
+    if (note.length > maxNoteLen) maxNoteLen = note.length;
+
+    const row = sheet.addRow([idx + 1, item.amb.name, note, item.count]);
+    row.height = 24;
+
+    row.eachCell({ includeEmpty: true }, (cell, colNumber) => {
+      cell.border = THIN_BORDER;
+      cell.font = { name: 'Tajawal', size: 10, color: { argb: 'FF0D1B2E' } };
+      cell.alignment = { horizontal: 'center', vertical: 'middle' };
+
+      if (colNumber === 2 || colNumber === 3) {
+        cell.alignment = { horizontal: 'right', vertical: 'middle' };
+      }
+      if (colNumber === 2) {
+        cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FF0D1B2E' } };
+      } else if (colNumber === 4) {
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } };
+        cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FFB45309' } };
+      }
+    });
+  });
+
+  const totalsRow = sheet.addRow(['', 'الإجمالي', '', grandTotal]);
+  totalsRow.height = 28;
+  totalsRow.eachCell({ includeEmpty: true }, (cell, colNumber) => {
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE6EFF8' } };
+    cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FF102A52' } };
+    cell.alignment = {
+      horizontal: colNumber === 2 ? 'right' : 'center',
+      vertical: 'middle',
+    };
+    cell.border = THIN_BORDER;
+  });
+
+  sheet.getColumn(1).width = Math.max(6, String(ranked.length).length + 3);
+  sheet.getColumn(2).width = Math.max(22, Math.min(44, Math.ceil(maxNameLen * 1.15) + 4));
+  sheet.getColumn(3).width = Math.max(18, Math.min(36, Math.ceil(maxNoteLen * 1.1) + 4));
+  sheet.getColumn(4).width = 18;
+
+  const buffer = await workbook.xlsx.writeBuffer();
+  const blob = new Blob([buffer], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  });
+
+  const safeMosque = sanitizeFileSegment(mosqueLabel);
+  const filename = `سفراء_الفجر_${safeMosque}_${todayKey}.xlsx`;
   triggerFileDownload(blob, filename);
   return filename;
 }

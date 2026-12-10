@@ -215,6 +215,22 @@ export function compareAllTimeHeroesStats(a: StudentMonthStats, b: StudentMonthS
   return a.student.name.localeCompare(b.student.name, 'ar');
 }
 
+/**
+ * Sort comparator for Today's Attendance view:
+ * 1. total present across all months/years desc
+ * 2. total absent asc (then overall commitment % desc)
+ * 3. longest consecutive streak desc (bestStreak, then currentStreak)
+ * 4. student name asc (Arabic)
+ */
+export function compareTodayAttendanceOrder(a: StudentMonthStats, b: StudentMonthStats): number {
+  if (b.present !== a.present) return b.present - a.present;
+  if (a.absent !== b.absent) return a.absent - b.absent;
+  if (b.commitment !== a.commitment) return b.commitment - a.commitment;
+  if (b.bestStreak !== a.bestStreak) return b.bestStreak - a.bestStreak;
+  if (b.currentStreak !== a.currentStreak) return b.currentStreak - a.currentStreak;
+  return a.student.name.localeCompare(b.student.name, 'ar');
+}
+
 export function getRankedMonthStats(
   students: Student[],
   index: Map<number, Map<string, 1 | 2 | 3>>,

@@ -4,6 +4,7 @@ import { ArrowRight, Building2, LogOut } from 'lucide-react';
 import { auth, deleteSupervisorAuthAccount, SUPER_ADMIN_EMAIL } from './firebase';
 import {
   ActiveTab,
+  Ambassador,
   AttendanceRecord,
   AttendanceStatus,
   AttendanceStatusValue,
@@ -23,12 +24,14 @@ import {
 import { buildAttendanceIndex, getStatusFromIndex } from './utils/stats';
 import {
   AppDataState,
+  createEmptyAppDataState,
   exportBackupJsonFile,
   loadThemeMode,
   saveThemeMode,
   validateAndParseBackup,
 } from './utils/storage';
 import {
+  buildWhatsAppAmbassadorsReport,
   buildWhatsAppDailyReport,
   copyTextToClipboard,
   exportMonthlyCsv,
@@ -37,6 +40,7 @@ import {
 import {
   ExcelExportScope,
   exportAllMosquesExcel,
+  exportAmbassadorsExcel,
   exportMonthlyExcel,
 } from './utils/excelExport';
 import {
@@ -47,6 +51,7 @@ import {
   parseExcelWorkbook,
 } from './utils/excelImport';
 import {
+  deleteAmbassadorFromFirestore,
   deleteDeviceRecordInFirestore,
   deleteMosqueCompletely,
   deleteStudentFromFirestore,
@@ -62,10 +67,12 @@ import {
   saveMosqueLocalCache,
   setAttendanceStatusInFirestore,
   subscribeAllMosques,
+  subscribeMosqueAmbassadors,
   subscribeMosqueBySupervisorEmail,
   subscribeMosqueData,
   subscribeMosqueDevices,
   subscribeSingleDevice,
+  upsertAmbassadorInFirestore,
   upsertStudentInFirestore,
 } from './services/firestoreService';
 import {
@@ -81,6 +88,8 @@ import { NavigationBar } from './components/NavigationBar';
 import { TodayView } from './components/TodayView';
 import { MonthlyTableView } from './components/MonthlyTableView';
 import { LeaderboardView } from './components/LeaderboardView';
+import { AmbassadorsView } from './components/AmbassadorsView';
+import { AmbassadorModal } from './components/AmbassadorModal';
 import { StudentsView } from './components/StudentsView';
 import { StudentModal } from './components/StudentModal';
 import { ConfirmDialog } from './components/ConfirmDialog';
@@ -127,7 +136,7 @@ export default function App() {
   const [data, setData] = useState<AppDataState>(() =>
     initialSession?.mosqueId
       ? loadMosqueLocalCache(initialSession.mosqueId)
-      : { students: [], attendance: [] }
+      : createEmptyAppDataState()
   );
 
   // Super Admin aggregated data across all mosques
@@ -173,6 +182,9 @@ export default function App() {
   const [isStudentModalOpen, setIsStudentModalOpen] = useState(false);
   const [editingStudent, setEditingStudent] = useState<Student | null>(null);
   const [deletingStudent, setDeletingStudent] = useState<Student | null>(null);
+  const [isAmbassadorModalOpen, setIsAmbassadorModalOpen] = useState(false);
+  const [editingAmbassador, setEditingAmbassador] = useState<Ambassador | null>(null);
+  const [deletingAmbassador, setDeletingAmbassador] = useState<Ambassador | null>(null);
   const [parsedExcelWorkbook, setParsedExcelWorkbook] = useState<ParsedExcelWorkbook | null>(null);
   const [isImportingExcel, setIsImportingExcel] = useState(false);
 
@@ -232,7 +244,7 @@ export default function App() {
       if (!firebaseUser) {
         setSession(null);
         setActiveMosque(null);
-        setData({ students: [], attendance: [] });
+        setData(createEmptyAppDataState());
         setAllMosques([]);
         setMosqueDataMap({});
         setUnassignedSupervisorEmail(null);
@@ -330,6 +342,7 @@ export default function App() {
     if (!mosqueId) {
       setPendingFlag('active_students', false);
       setPendingFlag('active_attendance', false);
+      setPendingFlag('active_ambassadors', false);
       return;
     }
 
@@ -338,14 +351,19 @@ export default function App() {
 
     let latestStudents: Student[] | null = null;
     let latestAttendance: AttendanceRecord[] | null = null;
+    let latestAmbassadors: Ambassador[] | null = null;
 
-    const unsub = subscribeMosqueData(
+    const unsubMain = subscribeMosqueData(
       mosqueId,
       (students, pending) => {
         latestStudents = students;
         setPendingFlag('active_students', pending);
         setData((prev) => {
-          const next = { students, attendance: latestAttendance ?? prev.attendance };
+          const next: AppDataState = {
+            students,
+            attendance: latestAttendance ?? prev.attendance,
+            ambassadors: latestAmbassadors ?? prev.ambassadors,
+          };
           saveMosqueLocalCache(mosqueId, next);
           return next;
         });
@@ -354,7 +372,31 @@ export default function App() {
         latestAttendance = attendance;
         setPendingFlag('active_attendance', pending);
         setData((prev) => {
-          const next = { students: latestStudents ?? prev.students, attendance };
+          const next: AppDataState = {
+            students: latestStudents ?? prev.students,
+            attendance,
+            ambassadors: latestAmbassadors ?? prev.ambassadors,
+          };
+          saveMosqueLocalCache(mosqueId, next);
+          return next;
+        });
+      },
+      () => {
+        // Keep local cache intact if Firestore reports transient error
+      }
+    );
+
+    const unsubAmbassadors = subscribeMosqueAmbassadors(
+      mosqueId,
+      (ambassadors, pending) => {
+        latestAmbassadors = ambassadors;
+        setPendingFlag('active_ambassadors', pending);
+        setData((prev) => {
+          const next: AppDataState = {
+            students: latestStudents ?? prev.students,
+            attendance: latestAttendance ?? prev.attendance,
+            ambassadors,
+          };
           saveMosqueLocalCache(mosqueId, next);
           return next;
         });
@@ -365,7 +407,8 @@ export default function App() {
     );
 
     return () => {
-      unsub();
+      unsubMain();
+      unsubAmbassadors();
     };
   }, [activeMosque?.id, setPendingFlag]);
 
@@ -415,7 +458,7 @@ export default function App() {
           signOut(auth).catch(() => {});
           setSession(null);
           setActiveMosque(null);
-          setData({ students: [], attendance: [] });
+          setData(createEmptyAppDataState());
           setUnassignedSupervisorEmail(null);
         });
       }
@@ -483,7 +526,7 @@ export default function App() {
         (students, pending) => {
           setPendingFlag(`m_stu_${mosque.id}`, pending);
           setMosqueDataMap((prev) => {
-            const current = prev[mosque.id] ?? { students: [], attendance: [] };
+            const current = prev[mosque.id] ?? createEmptyAppDataState();
             const updated = { ...current, students };
             saveMosqueLocalCache(mosque.id, updated);
             return { ...prev, [mosque.id]: updated };
@@ -492,7 +535,7 @@ export default function App() {
         (attendance, pending) => {
           setPendingFlag(`m_att_${mosque.id}`, pending);
           setMosqueDataMap((prev) => {
-            const current = prev[mosque.id] ?? { students: [], attendance: [] };
+            const current = prev[mosque.id] ?? createEmptyAppDataState();
             const updated = { ...current, attendance };
             saveMosqueLocalCache(mosque.id, updated);
             return { ...prev, [mosque.id]: updated };
@@ -527,7 +570,7 @@ export default function App() {
 
   const mosqueAggregates = useMemo<MosqueAggregate[]>(() => {
     return allMosques.map((mosque) => {
-      const mData = mosqueDataMap[mosque.id] ?? { students: [], attendance: [] };
+      const mData = mosqueDataMap[mosque.id] ?? createEmptyAppDataState();
       const devices = mosqueDevicesMap[mosque.id] ?? [];
       return {
         mosque,
@@ -618,7 +661,7 @@ export default function App() {
       await signOut(auth);
       setSession(null);
       setActiveMosque(null);
-      setData({ students: [], attendance: [] });
+      setData(createEmptyAppDataState());
       setUnassignedSupervisorEmail(null);
     } catch {
       showToast('حدث خطأ أثناء تسجيل الخروج.', 'error');
@@ -831,6 +874,7 @@ export default function App() {
 
     setData((prev) => {
       const next: AppDataState = {
+        ...prev,
         students: prev.students.filter((s) => s.id !== removedId),
         attendance: prev.attendance.filter((r) => r.studentId !== removedId),
       };
@@ -842,6 +886,139 @@ export default function App() {
     setDeletingStudent(null);
     showToast(`تم حذف الطالب «${removedName}» وجميع سجلات حضوره.`, 'info');
   }, [deletingStudent, data.attendance, showToast]);
+
+  // =========================================================================
+  // Ambassadors (سفير الفجر) CRUD & Direct Total Count Actions
+  // =========================================================================
+  const handleOpenAddAmbassador = useCallback(() => {
+    setEditingAmbassador(null);
+    setIsAmbassadorModalOpen(true);
+  }, []);
+
+  const handleOpenEditAmbassador = useCallback((ambassador: Ambassador) => {
+    setEditingAmbassador(ambassador);
+    setIsAmbassadorModalOpen(true);
+  }, []);
+
+  const handleSaveAmbassador = useCallback(
+    (payload: { name: string; studentId?: number; count: number; note: string }) => {
+      const mosqueId = activeMosqueRef.current?.id;
+      if (!mosqueId) return;
+      const safeCount = Math.max(0, Math.min(99999, Math.trunc(payload.count)));
+
+      if (editingAmbassador) {
+        const updatedAmb: Ambassador = {
+          ...editingAmbassador,
+          name: payload.name,
+          ...(payload.studentId !== undefined ? { studentId: payload.studentId } : {}),
+          count: safeCount,
+          note: payload.note,
+        };
+        setData((prev) => {
+          const next: AppDataState = {
+            ...prev,
+            ambassadors: prev.ambassadors.map((a) =>
+              a.id === editingAmbassador.id ? updatedAmb : a
+            ),
+          };
+          saveMosqueLocalCache(mosqueId, next);
+          return next;
+        });
+        upsertAmbassadorInFirestore(mosqueId, updatedAmb);
+        showToast(`تم تحديث بيانات السفير «${payload.name}».`, 'success');
+      } else {
+        const maxId = data.ambassadors.reduce((m, a) => (a.id > m ? a.id : m), 0);
+        const newAmb: Ambassador = {
+          id: maxId + 1,
+          name: payload.name,
+          ...(payload.studentId !== undefined ? { studentId: payload.studentId } : {}),
+          count: safeCount,
+          note: payload.note,
+          createdAt: Date.now(),
+        };
+        setData((prev) => {
+          const next: AppDataState = {
+            ...prev,
+            ambassadors: [...prev.ambassadors, newAmb],
+          };
+          saveMosqueLocalCache(mosqueId, next);
+          return next;
+        });
+        upsertAmbassadorInFirestore(mosqueId, newAmb);
+        showToast(`تمت إضافة «${payload.name}» إلى سفراء الفجر.`, 'success');
+      }
+
+      setIsAmbassadorModalOpen(false);
+      setEditingAmbassador(null);
+    },
+    [editingAmbassador, data.ambassadors, showToast]
+  );
+
+  const handleConfirmDeleteAmbassador = useCallback(() => {
+    const mosqueId = activeMosqueRef.current?.id;
+    if (!deletingAmbassador || !mosqueId) return;
+
+    const removedName = deletingAmbassador.name;
+    const removedId = deletingAmbassador.id;
+
+    setData((prev) => {
+      const next: AppDataState = {
+        ...prev,
+        ambassadors: prev.ambassadors.filter((a) => a.id !== removedId),
+      };
+      saveMosqueLocalCache(mosqueId, next);
+      return next;
+    });
+
+    deleteAmbassadorFromFirestore(mosqueId, removedId);
+    setDeletingAmbassador(null);
+    showToast(`تم حذف السفير «${removedName}» بنجاح.`, 'info');
+  }, [deletingAmbassador, showToast]);
+
+  const handleSetAmbassadorCount = useCallback(
+    (ambassadorId: number, count: number) => {
+      const mosqueId = activeMosqueRef.current?.id;
+      if (!mosqueId) return;
+      const safeCount = Math.max(0, Math.min(99999, Math.trunc(count)));
+      const existing = data.ambassadors.find((a) => a.id === ambassadorId);
+      if (!existing) return;
+
+      const updatedTarget: Ambassador = { ...existing, count: safeCount };
+
+      setData((prev) => {
+        const next: AppDataState = {
+          ...prev,
+          ambassadors: prev.ambassadors.map((amb) =>
+            amb.id === ambassadorId ? { ...amb, count: safeCount } : amb
+          ),
+        };
+        saveMosqueLocalCache(mosqueId, next);
+        return next;
+      });
+
+      upsertAmbassadorInFirestore(mosqueId, updatedTarget);
+    },
+    [data.ambassadors]
+  );
+
+  const handleCopyAmbassadorsWhatsApp = useCallback(async () => {
+    const text = buildWhatsAppAmbassadorsReport(data.ambassadors, activeMosque?.name);
+    const copied = await copyTextToClipboard(text);
+    if (copied) {
+      showToast('تم نسخ ترتيب سفراء الفجر للواتساب بنجاح.', 'success');
+    } else {
+      showToast('تعذّر النسخ التلقائي، يرجى المحاولة مرة أخرى.', 'error');
+    }
+  }, [data.ambassadors, activeMosque?.name, showToast]);
+
+  const handleExportAmbassadorsExcel = useCallback(async () => {
+    try {
+      const filename = await exportAmbassadorsExcel(data.ambassadors, activeMosque?.name);
+      showToast(`تم تصدير كشف سفراء الفجر (${filename}) بنجاح.`, 'success');
+    } catch {
+      showToast('حدث خطأ أثناء إنشاء كشف سفراء الفجر.', 'error');
+    }
+  }, [data.ambassadors, activeMosque?.name, showToast]);
 
   // =========================================================================
   // Month Navigation
@@ -1046,20 +1223,26 @@ export default function App() {
             mosqueId,
             merged.affectedStudents,
             merged.nextState.attendance,
-            merged.affectedDateKeys
+            merged.affectedDateKeys,
+            merged.affectedAmbassadors
           );
         }
 
         setParsedExcelWorkbook(null);
 
+        const ambSummary =
+          preview.ambassadorCount > 0
+            ? ` + ${preview.ambassadorCount} سفير فجر (${preview.ambassadorTotalInvitees} مدعو)`
+            : '';
+
         if (options.saveMode === 'replace') {
           showToast(
-            `تم استبدال بيانات المسجد بنجاح (${merged.nextState.students.length} طالب و ${merged.importedRecordsCount} سجل حضور).`,
+            `تم استبدال بيانات المسجد بنجاح (${merged.nextState.students.length} طالب و ${merged.importedRecordsCount} سجل حضور${ambSummary}).`,
             'success'
           );
         } else {
           showToast(
-            `تم استيراد ودمج بيانات الإكسل بنجاح (${merged.addedStudentsCount} طالب جديد، ${merged.updatedStudentsCount} محدّث، و ${merged.importedRecordsCount} سجل حضور).`,
+            `تم استيراد ودمج بيانات الإكسل بنجاح (${merged.addedStudentsCount} طالب جديد، ${merged.updatedStudentsCount} محدّث، و ${merged.importedRecordsCount} سجل حضور${ambSummary}).`,
             'success'
           );
         }
@@ -1306,6 +1489,7 @@ export default function App() {
           activeTab={activeTab}
           onChangeTab={setActiveTab}
           studentCount={data.students.length}
+          ambassadorCount={data.ambassadors.length}
           theme={theme}
         />
 
@@ -1351,6 +1535,18 @@ export default function App() {
             />
           )}
 
+          {activeTab === 'ambassadors' && (
+            <AmbassadorsView
+              ambassadors={data.ambassadors}
+              onAddAmbassador={handleOpenAddAmbassador}
+              onEditAmbassador={handleOpenEditAmbassador}
+              onDeleteAmbassador={setDeletingAmbassador}
+              onSetAmbassadorCount={handleSetAmbassadorCount}
+              onCopyWhatsApp={handleCopyAmbassadorsWhatsApp}
+              onExportExcel={handleExportAmbassadorsExcel}
+            />
+          )}
+
           {activeTab === 'students' && (
             <StudentsView
               students={data.students}
@@ -1375,6 +1571,18 @@ export default function App() {
         onSave={handleSaveStudent}
       />
 
+      <AmbassadorModal
+        isOpen={isAmbassadorModalOpen}
+        editingAmbassador={editingAmbassador}
+        students={data.students}
+        existingAmbassadors={data.ambassadors}
+        onClose={() => {
+          setIsAmbassadorModalOpen(false);
+          setEditingAmbassador(null);
+        }}
+        onSave={handleSaveAmbassador}
+      />
+
       <ConfirmDialog
         isOpen={Boolean(deletingStudent)}
         title="تأكيد حذف الطالب"
@@ -1386,6 +1594,19 @@ export default function App() {
         confirmLabel="نعم، احذف الطالب"
         onConfirm={handleConfirmDeleteStudent}
         onCancel={() => setDeletingStudent(null)}
+      />
+
+      <ConfirmDialog
+        isOpen={Boolean(deletingAmbassador)}
+        title="تأكيد حذف السفير"
+        message={
+          deletingAmbassador
+            ? `هل أنت متأكد من حذف «${deletingAmbassador.name}» من قائمة سفراء الفجر نهائياً؟`
+            : ''
+        }
+        confirmLabel="نعم، احذف السفير"
+        onConfirm={handleConfirmDeleteAmbassador}
+        onCancel={() => setDeletingAmbassador(null)}
       />
 
       <SettingsDrawer

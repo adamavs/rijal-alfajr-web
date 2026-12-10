@@ -22,12 +22,22 @@ export interface AttendanceRecord {
   status: RecordedStatusValue;
 }
 
+export interface Ambassador {
+  id: number;
+  name: string;
+  studentId?: number;
+  count: number;
+  note?: string;
+  createdAt: number;
+}
+
 export interface BackupPayload {
   app: 'rijal_al_fajr';
   version: 1;
   exportedAt: number;
   students: Student[];
   attendance: AttendanceRecord[];
+  ambassadors?: Ambassador[];
 }
 
 export interface StudentMonthStats {
@@ -41,7 +51,7 @@ export interface StudentMonthStats {
   bestStreak: number;
 }
 
-export type ActiveTab = 'today' | 'month' | 'heroes' | 'students';
+export type ActiveTab = 'today' | 'month' | 'heroes' | 'ambassadors' | 'students';
 export type ThemeMode = 'dark' | 'light';
 
 export type UserRole = 'super_admin' | 'supervisor';

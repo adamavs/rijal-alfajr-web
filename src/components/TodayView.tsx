@@ -12,9 +12,15 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
-import { AttendanceStatus, AttendanceStatusValue, Student } from '../types';
 import {
-  calculateCurrentStreak,
+  AttendanceStatus,
+  AttendanceStatusValue,
+  Student,
+  StudentMonthStats,
+} from '../types';
+import {
+  calculateStudentAllTimeStats,
+  compareTodayAttendanceOrder,
   getArabicFirstLetter,
   getStatusFromIndex,
 } from '../utils/stats';
@@ -87,33 +93,39 @@ export const TodayView: React.FC<TodayViewProps> = ({
     return { present, absent, excused, unrecorded, total, percent };
   }, [students, attendanceIndex, todayKey]);
 
-  const filteredStudents = useMemo(() => {
+  const sortedStudentStats = useMemo<StudentMonthStats[]>(() => {
+    return students
+      .map((s) => calculateStudentAllTimeStats(s, attendanceIndex, todayReferenceDate))
+      .sort(compareTodayAttendanceOrder);
+  }, [students, attendanceIndex, todayReferenceDate]);
+
+  const filteredStudents = useMemo<StudentMonthStats[]>(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return students;
-    return students.filter(
-      (s) =>
+    if (!q) return sortedStudentStats;
+    return sortedStudentStats.filter(
+      ({ student: s }) =>
         s.name.toLowerCase().includes(q) ||
         s.phone.toLowerCase().includes(q) ||
         s.note.toLowerCase().includes(q)
     );
-  }, [students, query]);
+  }, [sortedStudentStats, query]);
 
   const { unmarkedStudents, markedStudents } = useMemo(() => {
-    const unmarked: Student[] = [];
-    const marked: Student[] = [];
+    const unmarked: StudentMonthStats[] = [];
+    const marked: StudentMonthStats[] = [];
 
-    for (const student of filteredStudents) {
-      const heldGroup = holdingGroups[student.id];
+    for (const item of filteredStudents) {
+      const heldGroup = holdingGroups[item.student.id];
       if (heldGroup === 'unmarked') {
-        unmarked.push(student);
+        unmarked.push(item);
       } else if (heldGroup === 'marked') {
-        marked.push(student);
+        marked.push(item);
       } else {
-        const st = getStatusFromIndex(attendanceIndex, student.id, todayKey);
+        const st = getStatusFromIndex(attendanceIndex, item.student.id, todayKey);
         if (st === AttendanceStatus.EMPTY) {
-          unmarked.push(student);
+          unmarked.push(item);
         } else {
-          marked.push(student);
+          marked.push(item);
         }
       }
     }
@@ -179,12 +191,10 @@ export const TodayView: React.FC<TodayViewProps> = ({
   const showAllMarkedBanner =
     summary.total > 0 && summary.unrecorded === 0 && unmarkedStudents.length === 0;
 
-  const renderStudentCard = (student: Student) => {
+  const renderStudentCard = (stats: StudentMonthStats) => {
+    const { student } = stats;
     const status = getStatusFromIndex(attendanceIndex, student.id, todayKey);
-    const streak = calculateCurrentStreak(
-      attendanceIndex.get(student.id),
-      todayReferenceDate
-    );
+    const streak = stats.currentStreak;
     const initial = getArabicFirstLetter(student.name);
 
     const avatarBg =
@@ -249,16 +259,30 @@ export const TodayView: React.FC<TodayViewProps> = ({
                 {student.name}
               </h3>
 
-              {streak > 0 && (
+              <div className="flex shrink-0 items-center gap-1.5 whitespace-nowrap">
                 <span
-                  className="font-display tabular-nums flex shrink-0 items-center gap-1 text-xs font-extrabold whitespace-nowrap"
-                  style={{ color: 'var(--gold)' }}
-                  title={`سلسلة حضور متتالية: ${streak} يوم`}
+                  className="font-display tabular-nums inline-flex items-center rounded-lg px-2 py-0.5 text-[11px] font-bold"
+                  style={{
+                    backgroundColor:
+                      stats.present > 0 ? 'var(--present-bg)' : 'var(--card-elevated)',
+                    color: stats.present > 0 ? 'var(--present)' : 'var(--text-muted)',
+                  }}
+                  title={`إجمالي الحضور الشامل: ${stats.present} يوم`}
                 >
-                  <Flame className="h-4 w-4 fill-current" />
-                  <span>{streak} يوم</span>
+                  {stats.present} حضور
                 </span>
-              )}
+
+                {streak > 0 && (
+                  <span
+                    className="font-display tabular-nums flex items-center gap-0.5 text-xs font-extrabold"
+                    style={{ color: 'var(--gold)' }}
+                    title={`سلسلة حضور متتالية: ${streak} يوم`}
+                  >
+                    <Flame className="h-3.5 w-3.5 fill-current" />
+                    <span>{streak} يوم</span>
+                  </span>
+                )}
+              </div>
             </div>
 
             {(student.phone || student.note) && (

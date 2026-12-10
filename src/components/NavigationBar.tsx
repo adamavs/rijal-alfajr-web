@@ -1,11 +1,12 @@
 import React from 'react';
-import { CalendarDays, ClipboardCheck, Trophy, Users } from 'lucide-react';
+import { CalendarDays, ClipboardCheck, Star, Trophy, Users } from 'lucide-react';
 import { ActiveTab, ThemeMode } from '../types';
 
 interface NavigationBarProps {
   activeTab: ActiveTab;
   onChangeTab: (tab: ActiveTab) => void;
   studentCount: number;
+  ambassadorCount: number;
   theme: ThemeMode;
 }
 
@@ -18,6 +19,7 @@ const NAV_ITEMS: {
   { id: 'today', label: 'تحضير اليوم', shortLabel: 'تحضير اليوم', icon: ClipboardCheck },
   { id: 'month', label: 'جدول الشهر', shortLabel: 'جدول الشهر', icon: CalendarDays },
   { id: 'heroes', label: 'أبطال الفجر', shortLabel: 'أبطال الفجر', icon: Trophy },
+  { id: 'ambassadors', label: 'سفير الفجر', shortLabel: 'سفير الفجر', icon: Star },
   { id: 'students', label: 'الطلاب', shortLabel: 'الطلاب', icon: Users },
 ];
 
@@ -25,6 +27,7 @@ export const NavigationBar: React.FC<NavigationBarProps> = ({
   activeTab,
   onChangeTab,
   studentCount,
+  ambassadorCount,
   theme,
 }) => {
   return (
@@ -42,6 +45,12 @@ export const NavigationBar: React.FC<NavigationBarProps> = ({
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const isActive = activeTab === item.id;
+            const badgeCount =
+              item.id === 'students'
+                ? studentCount
+                : item.id === 'ambassadors'
+                ? ambassadorCount
+                : null;
 
             return (
               <button
@@ -62,14 +71,14 @@ export const NavigationBar: React.FC<NavigationBarProps> = ({
                 <span className="font-display text-[11px] font-bold leading-tight whitespace-nowrap lg:text-sm">
                   {item.label}
                 </span>
-                {item.id === 'students' && (
+                {badgeCount !== null && (
                   <span
                     className="font-display tabular-nums hidden lg:mr-auto lg:inline text-xs font-bold"
                     style={{
                       color: isActive ? 'var(--on-primary-container)' : 'var(--text-muted)',
                     }}
                   >
-                    {studentCount}
+                    {badgeCount}
                   </span>
                 )}
               </button>
@@ -78,7 +87,7 @@ export const NavigationBar: React.FC<NavigationBarProps> = ({
         </div>
       </aside>
 
-      {/* Mobile Bottom Navigation (< 700px) */}
+      {/* Mobile Bottom Navigation (< 700px) — 5 compact, non-overlapping tabs */}
       <nav
         aria-label="شريط التنقل السفلي"
         className="fixed right-0 bottom-0 left-0 z-40 border-t backdrop-blur-md min-[700px]:hidden pb-safe"
@@ -88,7 +97,7 @@ export const NavigationBar: React.FC<NavigationBarProps> = ({
           borderColor: 'var(--border-subtle)',
         }}
       >
-        <div className="grid h-16 grid-cols-4 items-center px-1">
+        <div className="grid h-16 grid-cols-5 items-center px-0.5">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const isActive = activeTab === item.id;
@@ -98,21 +107,21 @@ export const NavigationBar: React.FC<NavigationBarProps> = ({
                 key={item.id}
                 type="button"
                 onClick={() => onChangeTab(item.id)}
-                className="flex h-full flex-col items-center justify-center gap-1 px-1 transition-colors active:scale-95"
+                className="flex h-full min-w-0 flex-col items-center justify-center gap-1 px-0.5 transition-colors active:scale-95"
                 style={{
                   color: isActive ? 'var(--primary)' : 'var(--text-muted)',
                 }}
               >
                 <span
-                  className="flex h-8 w-14 items-center justify-center rounded-xl transition-colors"
+                  className="flex h-7 w-11 items-center justify-center rounded-xl transition-colors"
                   style={{
                     backgroundColor: isActive ? 'var(--primary-container)' : 'transparent',
                     color: isActive ? 'var(--on-primary-container)' : 'var(--text-muted)',
                   }}
                 >
-                  <Icon className="h-5 w-5" />
+                  <Icon className="h-[18px] w-[18px]" />
                 </span>
-                <span className="font-display text-[11px] font-bold leading-none whitespace-nowrap">
+                <span className="font-display max-w-full truncate text-[10px] font-bold leading-none whitespace-nowrap">
                   {item.shortLabel}
                 </span>
               </button>

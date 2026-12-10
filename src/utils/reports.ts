@@ -1,4 +1,4 @@
-import { AttendanceRecord, AttendanceStatus, Student } from '../types';
+import { Ambassador, AttendanceRecord, AttendanceStatus, Student } from '../types';
 import {
   formatArabicFullDate,
   formatArabicMonthYear,
@@ -93,6 +93,57 @@ export function buildWhatsAppDailyReport(
     '',
     '━━━━━━━━━━━━━━━━━━━━',
     '✨ «مَن صلَّى الصُّبحَ فهو في ذِمَّةِ الله» — بارك الله في همتكم وثباتكم 🤲'
+  );
+
+  return lines.join('\n');
+}
+
+/**
+ * Generates formatted Arabic WhatsApp ranking report for Ambassadors (سفير الفجر)
+ */
+export function buildWhatsAppAmbassadorsReport(
+  ambassadors: Ambassador[],
+  mosqueName?: string | null
+): string {
+  const titleScope = mosqueName?.trim()
+    ? `رجال الفجر — ${mosqueName.trim()}`
+    : 'رجال الفجر';
+
+  const ranked = [...ambassadors]
+    .map((amb) => ({
+      amb,
+      count:
+        typeof amb.count === 'number' && Number.isFinite(amb.count)
+          ? Math.max(0, Math.trunc(amb.count))
+          : 0,
+    }))
+    .sort((a, b) => {
+      if (b.count !== a.count) return b.count - a.count;
+      return a.amb.name.localeCompare(b.amb.name, 'ar');
+    });
+
+  const grandTotal = ranked.reduce((sum, item) => sum + item.count, 0);
+
+  const lines: string[] = [
+    `⭐ *ترتيب سفراء الفجر — ${titleScope}*`,
+    '━━━━━━━━━━━━━━━━━━━━',
+    `👥 *عدد السفراء:* ${ranked.length}`,
+    `🌟 *إجمالي المدعوين في المسجد:* ${grandTotal} مصلٍّ`,
+  ];
+
+  if (ranked.length > 0) {
+    lines.push('', '🏆 *قائمة سفراء الفجر:*');
+    ranked.forEach((item, idx) => {
+      const rankPrefix =
+        idx === 0 ? '🥇' : idx === 1 ? '🥈' : idx === 2 ? '🥉' : `${idx + 1}.`;
+      lines.push(`${rankPrefix} ${item.amb.name} — *${item.count}* مدعو`);
+    });
+  }
+
+  lines.push(
+    '',
+    '━━━━━━━━━━━━━━━━━━━━',
+    '✨ «مَن دَلَّ على خيرٍ فله مثلُ أجرِ فاعلِه» — جزاكم الله خيراً على همتكم في الدعوة لصلاة الفجر 🤲'
   );
 
   return lines.join('\n');
