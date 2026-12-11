@@ -21,7 +21,11 @@ import {
   getTodayDate,
   toDateKey,
 } from './utils/dates';
-import { buildAttendanceIndex, getStatusFromIndex } from './utils/stats';
+import {
+  buildAttendanceIndex,
+  buildMorningAdhkarIndex,
+  getStatusFromIndex,
+} from './utils/stats';
 import {
   AppDataState,
   createEmptyAppDataState,
@@ -66,12 +70,14 @@ import {
   saveCachedSession,
   saveMosqueLocalCache,
   setAttendanceStatusInFirestore,
+  setMorningAdhkarInFirestore,
   subscribeAllMosques,
   subscribeMosqueAmbassadors,
   subscribeMosqueBySupervisorEmail,
   subscribeMosqueData,
   subscribeMosqueDevices,
   subscribeSingleDevice,
+  updateMosqueMorningAdhkar,
   upsertAmbassadorInFirestore,
   upsertStudentInFirestore,
 } from './services/firestoreService';
@@ -108,6 +114,7 @@ function getInitialMosqueFromSession(session: CachedSession | null): MosqueDoc |
     id: session.mosqueId,
     name: session.mosqueName ?? 'المسجد',
     supervisorEmail: session.email,
+    enableMorningAdhkar: Boolean(session.enableMorningAdhkar),
     createdAt: 0,
     lastSyncAt: 0,
   };
@@ -266,6 +273,7 @@ export default function App() {
           role: 'super_admin',
           mosqueId: currentMosque?.id ?? null,
           mosqueName: currentMosque?.name ?? null,
+          enableMorningAdhkar: Boolean(currentMosque?.enableMorningAdhkar),
         };
         setSession(nextSession);
         saveCachedSession(nextSession);
@@ -309,6 +317,7 @@ export default function App() {
               role: 'supervisor',
               mosqueId: mosque.id,
               mosqueName: mosque.name,
+              enableMorningAdhkar: Boolean(mosque.enableMorningAdhkar),
             };
             setSession(nextSession);
             saveCachedSession(nextSession);
@@ -483,6 +492,13 @@ export default function App() {
       (mosques, pending) => {
         setAllMosques(mosques);
         setPendingFlag('all_mosques', pending);
+        const currentOpenId = activeMosqueRef.current?.id;
+        if (currentOpenId) {
+          const matched = mosques.find((m) => m.id === currentOpenId);
+          if (matched) {
+            setActiveMosque(matched);
+          }
+        }
       },
       () => {}
     );
@@ -594,6 +610,11 @@ export default function App() {
     [data.attendance]
   );
 
+  const morningAdhkarIndex = useMemo(
+    () => buildMorningAdhkarIndex(data.attendance),
+    [data.attendance]
+  );
+
   const todayStats = useMemo(() => {
     let present = 0;
     for (const s of data.students) {
@@ -623,6 +644,7 @@ export default function App() {
           ...session,
           mosqueId: mosque.id,
           mosqueName: mosque.name,
+          enableMorningAdhkar: Boolean(mosque.enableMorningAdhkar),
         };
         setSession(updatedSession);
         saveCachedSession(updatedSession);
@@ -638,6 +660,7 @@ export default function App() {
         ...session,
         mosqueId: null,
         mosqueName: null,
+        enableMorningAdhkar: false,
       };
       setSession(updatedSession);
       saveCachedSession(updatedSession);
@@ -751,8 +774,31 @@ export default function App() {
     }
   }, [deletingMosque, showToast]);
 
+  const handleToggleMosqueMorningAdhkar = useCallback(
+    async (mosque: MosqueDoc, enabled: boolean) => {
+      setAllMosques((prev) =>
+        prev.map((m) => (m.id === mosque.id ? { ...m, enableMorningAdhkar: enabled } : m))
+      );
+      if (activeMosqueRef.current?.id === mosque.id) {
+        setActiveMosque((prev) => (prev ? { ...prev, enableMorningAdhkar: enabled } : prev));
+      }
+      try {
+        await updateMosqueMorningAdhkar(mosque.id, enabled);
+        showToast(
+          enabled
+            ? `تم تفعيل كشف أذكار الصباح لـ «${mosque.name}».`
+            : `تم إيقاف كشف أذكار الصباح لـ «${mosque.name}».`,
+          'info'
+        );
+      } catch {
+        showToast('تعذّر تحديث إعداد أذكار الصباح، يرجى المحاولة مرة أخرى.', 'error');
+      }
+    },
+    [showToast]
+  );
+
   // =========================================================================
-  // Attendance Actions (Optimistic Local + Offline-First Firestore)
+  // Attendance & Morning Adhkar Actions (Optimistic Local + Offline-First Firestore)
   // =========================================================================
   const handleSetStatus = useCallback(
     (studentId: number, dateKey: string, status: AttendanceStatusValue) => {
@@ -760,13 +806,28 @@ export default function App() {
       if (!mosqueId) return;
 
       setData((prev) => {
+        const existing = prev.attendance.find(
+          (r) => r.studentId === studentId && r.dateKey === dateKey
+        );
+        const keepAdhkar = Boolean(existing?.morningAdhkar);
         const filtered = prev.attendance.filter(
           (r) => !(r.studentId === studentId && r.dateKey === dateKey)
         );
         const next: AppDataState =
-          status === AttendanceStatus.EMPTY
+          status === AttendanceStatus.EMPTY && !keepAdhkar
             ? { ...prev, attendance: filtered }
-            : { ...prev, attendance: [...filtered, { studentId, dateKey, status }] };
+            : {
+                ...prev,
+                attendance: [
+                  ...filtered,
+                  {
+                    studentId,
+                    dateKey,
+                    status,
+                    ...(keepAdhkar ? { morningAdhkar: true } : {}),
+                  },
+                ],
+              };
         saveMosqueLocalCache(mosqueId, next);
         return next;
       });
@@ -776,16 +837,60 @@ export default function App() {
     []
   );
 
+  const handleToggleStudentMorningAdhkar = useCallback(
+    (studentId: number, dateKey: string, enabled: boolean) => {
+      const mosqueId = activeMosqueRef.current?.id;
+      if (!mosqueId) return;
+
+      setData((prev) => {
+        const existing = prev.attendance.find(
+          (r) => r.studentId === studentId && r.dateKey === dateKey
+        );
+        const existingStatus: AttendanceStatusValue =
+          existing?.status ?? AttendanceStatus.EMPTY;
+        const filtered = prev.attendance.filter(
+          (r) => !(r.studentId === studentId && r.dateKey === dateKey)
+        );
+        const next: AppDataState =
+          existingStatus === AttendanceStatus.EMPTY && !enabled
+            ? { ...prev, attendance: filtered }
+            : {
+                ...prev,
+                attendance: [
+                  ...filtered,
+                  {
+                    studentId,
+                    dateKey,
+                    status: existingStatus,
+                    ...(enabled ? { morningAdhkar: true } : {}),
+                  },
+                ],
+              };
+        saveMosqueLocalCache(mosqueId, next);
+        return next;
+      });
+
+      setMorningAdhkarInFirestore(mosqueId, studentId, dateKey, enabled);
+    },
+    []
+  );
+
   const handleMarkAllPresent = useCallback(() => {
     const mosqueId = activeMosqueRef.current?.id;
     if (!mosqueId || data.students.length === 0) return;
 
     setData((prev) => {
+      const todayAdhkarSet = new Set(
+        prev.attendance
+          .filter((r) => r.dateKey === todayKey && r.morningAdhkar)
+          .map((r) => r.studentId)
+      );
       const remaining = prev.attendance.filter((r) => r.dateKey !== todayKey);
-      const todayRecords = prev.students.map((s) => ({
+      const todayRecords: AttendanceRecord[] = prev.students.map((s) => ({
         studentId: s.id,
         dateKey: todayKey,
         status: AttendanceStatus.PRESENT,
+        ...(todayAdhkarSet.has(s.id) ? { morningAdhkar: true } : {}),
       }));
       const next: AppDataState = {
         ...prev,
@@ -1092,14 +1197,23 @@ export default function App() {
           selectedYear,
           selectedMonth,
           activeMosque?.name,
-          scope
+          scope,
+          Boolean(activeMosque?.enableMorningAdhkar)
         );
         showToast(`تم تصدير ملف الإكسل (${filename}) بنجاح.`, 'success');
       } catch {
         showToast('حدث خطأ أثناء إنشاء ملف الإكسل.', 'error');
       }
     },
-    [data.students, data.attendance, selectedYear, selectedMonth, activeMosque?.name, showToast]
+    [
+      data.students,
+      data.attendance,
+      selectedYear,
+      selectedMonth,
+      activeMosque?.name,
+      activeMosque?.enableMorningAdhkar,
+      showToast,
+    ]
   );
 
   const handleExportAllMosquesExcel = useCallback(async () => {
@@ -1382,6 +1496,7 @@ export default function App() {
             onDeleteMosque={(m) => setDeletingMosque(m)}
             onCopyMosqueCredentials={handleCopyMosqueCredentials}
             onOpenMosqueDevices={(m) => setViewingDevicesMosqueId(m.id)}
+            onToggleMorningAdhkar={handleToggleMosqueMorningAdhkar}
             onExportAllExcel={handleExportAllMosquesExcel}
             isExportingExcel={isExportingAllExcel}
           />
@@ -1498,10 +1613,13 @@ export default function App() {
             <TodayView
               students={data.students}
               attendanceIndex={attendanceIndex}
+              morningAdhkarIndex={morningAdhkarIndex}
+              enableMorningAdhkar={Boolean(activeMosque?.enableMorningAdhkar)}
               todayKey={todayKey}
               todayDateLabel={todayDateLabel}
               todayReferenceDate={todayDate}
               onSetStatus={handleSetStatus}
+              onToggleMorningAdhkar={handleToggleStudentMorningAdhkar}
               onMarkAllPresent={handleMarkAllPresent}
               onCopyWhatsApp={handleCopyWhatsApp}
               onShareReport={handleShareReport}

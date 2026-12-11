@@ -15,6 +15,7 @@ import {
   Plus,
   Search,
   Smartphone,
+  Sun,
   Trash2,
   Users,
 } from 'lucide-react';
@@ -36,6 +37,7 @@ interface SuperAdminDashboardProps {
   onDeleteMosque: (mosque: MosqueDoc) => void;
   onCopyMosqueCredentials: (mosque: MosqueDoc) => void;
   onOpenMosqueDevices: (mosque: MosqueDoc) => void;
+  onToggleMorningAdhkar: (mosque: MosqueDoc, enabled: boolean) => void;
   onExportAllExcel: () => void;
   isExportingExcel: boolean;
 }
@@ -81,6 +83,7 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
   onDeleteMosque,
   onCopyMosqueCredentials,
   onOpenMosqueDevices,
+  onToggleMorningAdhkar,
   onExportAllExcel,
   isExportingExcel,
 }) => {
@@ -604,6 +607,72 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                       <span className="tabular-nums">
                         الأجهزة المتصلة: {item.activeDevicesCount}
                       </span>
+                    </button>
+                  </div>
+
+                  {/* Morning Adhkar Feature Toggle */}
+                  <div
+                    className="flex items-center justify-between gap-3 rounded-xl border px-3 py-2.5 transition-colors"
+                    style={{
+                      backgroundColor: mosque.enableMorningAdhkar
+                        ? 'var(--gold-container)'
+                        : 'var(--card-elevated)',
+                      borderColor: mosque.enableMorningAdhkar
+                        ? 'var(--gold)'
+                        : 'var(--border-subtle)',
+                    }}
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <Sun
+                        className="h-4 w-4 shrink-0"
+                        style={{
+                          color: mosque.enableMorningAdhkar
+                            ? 'var(--gold)'
+                            : 'var(--text-muted)',
+                        }}
+                      />
+                      <span
+                        className="font-display truncate text-xs font-bold"
+                        style={{
+                          color: mosque.enableMorningAdhkar
+                            ? 'var(--on-gold-container)'
+                            : 'var(--text)',
+                        }}
+                      >
+                        تفعيل كشف أذكار الصباح
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      role="switch"
+                      dir="ltr"
+                      aria-checked={Boolean(mosque.enableMorningAdhkar)}
+                      aria-label={`تفعيل كشف أذكار الصباح لـ ${mosque.name}`}
+                      onClick={() =>
+                        onToggleMorningAdhkar(mosque, !Boolean(mosque.enableMorningAdhkar))
+                      }
+                      className="relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors duration-200 focus:outline-none"
+                      style={{
+                        backgroundColor: mosque.enableMorningAdhkar
+                          ? '#F5C249'
+                          : 'var(--surface)',
+                        borderColor: mosque.enableMorningAdhkar
+                          ? '#F5C249'
+                          : 'var(--border)',
+                      }}
+                    >
+                      <span
+                        className="inline-block h-4 w-4 rounded-full shadow-xs transition-transform duration-200"
+                        style={{
+                          backgroundColor: mosque.enableMorningAdhkar
+                            ? '#0B182E'
+                            : 'var(--text-muted)',
+                          transform: mosque.enableMorningAdhkar
+                            ? 'translateX(23px)'
+                            : 'translateX(3px)',
+                        }}
+                      />
                     </button>
                   </div>
                 </div>

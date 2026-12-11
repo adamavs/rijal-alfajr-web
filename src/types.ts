@@ -19,7 +19,8 @@ export interface Student {
 export interface AttendanceRecord {
   studentId: number;
   dateKey: string; // Gregorian "YYYY-MM-DD"
-  status: RecordedStatusValue;
+  status: AttendanceStatusValue;
+  morningAdhkar?: boolean;
 }
 
 export interface Ambassador {
@@ -61,6 +62,7 @@ export interface MosqueDoc {
   name: string;
   supervisorEmail: string;
   supervisorPassword?: string;
+  enableMorningAdhkar?: boolean;
   createdAt: number;
   lastSyncAt: number;
 }
@@ -91,4 +93,5 @@ export interface CachedSession {
   role: UserRole;
   mosqueId: string | null;
   mosqueName: string | null;
+  enableMorningAdhkar?: boolean;
 }

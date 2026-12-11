@@ -51,6 +51,7 @@ export function loadCachedSession(): CachedSession | null {
       role: parsed.role === 'super_admin' ? 'super_admin' : 'supervisor',
       mosqueId: typeof parsed.mosqueId === 'string' ? parsed.mosqueId : null,
       mosqueName: typeof parsed.mosqueName === 'string' ? parsed.mosqueName : null,
+      enableMorningAdhkar: Boolean(parsed.enableMorningAdhkar),
     };
   } catch {
     return null;
@@ -124,6 +125,7 @@ export function parseMosqueDoc(id: string, data: DocumentData): MosqueDoc {
       typeof data.supervisorEmail === 'string' ? data.supervisorEmail.trim().toLowerCase() : '',
     supervisorPassword:
       typeof data.supervisorPassword === 'string' ? data.supervisorPassword : '',
+    enableMorningAdhkar: Boolean(data.enableMorningAdhkar),
     createdAt: toEpochMillis(data.createdAt, now),
     lastSyncAt: toEpochMillis(data.lastSyncAt, toEpochMillis(data.createdAt, now)),
   };
@@ -158,14 +160,22 @@ export function parseAttendanceSnapshot(snap: QuerySnapshot<DocumentData>): Atte
     if (!isValidDateKey(dateKey)) continue;
     const raw = d.data();
 
-    // Primary layout: { dateKey, records: { [studentId]: 1|2|3 }, updatedAt }
+    // Primary layout: { dateKey, records: { [studentId]: 1|2|3 }, adhkar?: { [studentId]: true }, updatedAt }
     const mapSource: Record<string, unknown> =
       raw && typeof raw.records === 'object' && raw.records !== null
         ? (raw.records as Record<string, unknown>)
         : raw;
 
+    const adhkarSource: Record<string, unknown> =
+      raw && typeof raw.adhkar === 'object' && raw.adhkar !== null
+        ? (raw.adhkar as Record<string, unknown>)
+        : {};
+
+    const statusByStudent = new Map<number, RecordedStatusValue>();
     for (const [key, val] of Object.entries(mapSource)) {
-      if (key === 'dateKey' || key === 'updatedAt' || key === 'records') continue;
+      if (key === 'dateKey' || key === 'updatedAt' || key === 'records' || key === 'adhkar') {
+        continue;
+      }
       const studentId = Number.parseInt(key, 10);
       const status = typeof val === 'number' ? Math.trunc(val) : Number(val);
       if (
@@ -175,10 +185,33 @@ export function parseAttendanceSnapshot(snap: QuerySnapshot<DocumentData>): Atte
           status === AttendanceStatus.ABSENT ||
           status === AttendanceStatus.EXCUSED)
       ) {
+        statusByStudent.set(studentId, status as RecordedStatusValue);
+      }
+    }
+
+    const adhkarStudents = new Set<number>();
+    for (const [key, val] of Object.entries(adhkarSource)) {
+      if (val !== true) continue;
+      const studentId = Number.parseInt(key, 10);
+      if (Number.isFinite(studentId) && studentId > 0) {
+        adhkarStudents.add(studentId);
+      }
+    }
+
+    const allStudentIds = new Set<number>([
+      ...statusByStudent.keys(),
+      ...adhkarStudents.keys(),
+    ]);
+
+    for (const studentId of allStudentIds) {
+      const status = statusByStudent.get(studentId) ?? AttendanceStatus.EMPTY;
+      const morningAdhkar = adhkarStudents.has(studentId);
+      if (status !== AttendanceStatus.EMPTY || morningAdhkar) {
         records.push({
           studentId,
           dateKey,
-          status: status as RecordedStatusValue,
+          status,
+          ...(morningAdhkar ? { morningAdhkar: true } : {}),
         });
       }
     }
@@ -358,6 +391,7 @@ export async function createMosqueDocument(
     name: trimmedName,
     supervisorEmail: normalizedEmail,
     supervisorPassword,
+    enableMorningAdhkar: false,
     createdAt: now,
     lastSyncAt: now,
   });
@@ -366,6 +400,7 @@ export async function createMosqueDocument(
     name: trimmedName,
     supervisorEmail: normalizedEmail,
     supervisorPassword,
+    enableMorningAdhkar: false,
     createdAt: now,
     lastSyncAt: now,
   };
@@ -392,6 +427,26 @@ export async function updateMosqueDocument(
   }
 
   const writePromise = setDoc(mosqueRef, payload, { merge: true });
+  if (typeof navigator === 'undefined' || navigator.onLine) {
+    await writePromise;
+  } else {
+    writePromise.catch(() => {});
+  }
+}
+
+export async function updateMosqueMorningAdhkar(
+  mosqueId: string,
+  enabled: boolean
+): Promise<void> {
+  const mosqueRef = doc(db, 'mosques', mosqueId);
+  const writePromise = setDoc(
+    mosqueRef,
+    {
+      enableMorningAdhkar: enabled,
+      lastSyncAt: Date.now(),
+    },
+    { merge: true }
+  );
   if (typeof navigator === 'undefined' || navigator.onLine) {
     await writePromise;
   } else {
@@ -617,6 +672,7 @@ export function deleteStudentFromFirestore(
     const attRef = doc(db, 'mosques', mosqueId, 'attendance', dateKey);
     updateDoc(attRef, {
       [`records.${studentId}`]: deleteField(),
+      [`adhkar.${studentId}`]: deleteField(),
       updatedAt: now,
     }).catch(() => {});
   }
@@ -645,6 +701,37 @@ export function setAttendanceStatusInFirestore(
         dateKey,
         records: {
           [String(studentId)]: status,
+        },
+        updatedAt: now,
+      },
+      { merge: true }
+    ).catch(() => {});
+  }
+
+  touchMosqueLastSync(mosqueId).catch(() => {});
+}
+
+export function setMorningAdhkarInFirestore(
+  mosqueId: string,
+  studentId: number,
+  dateKey: string,
+  enabled: boolean
+): void {
+  const attRef = doc(db, 'mosques', mosqueId, 'attendance', dateKey);
+  const now = Date.now();
+
+  if (!enabled) {
+    updateDoc(attRef, {
+      [`adhkar.${studentId}`]: deleteField(),
+      updatedAt: now,
+    }).catch(() => {});
+  } else {
+    setDoc(
+      attRef,
+      {
+        dateKey,
+        adhkar: {
+          [String(studentId)]: true,
         },
         updatedAt: now,
       },
@@ -752,15 +839,29 @@ export async function importBackupToMosqueFirestore(
     );
   }
 
-  // Group imported attendance by dateKey
-  const byDate = new Map<string, Record<string, RecordedStatusValue>>();
+  // Group imported attendance & optional morningAdhkar by dateKey
+  const byDate = new Map<
+    string,
+    { records: Record<string, RecordedStatusValue>; adhkar: Record<string, boolean> }
+  >();
   for (const rec of payload.attendance) {
-    let map = byDate.get(rec.dateKey);
-    if (!map) {
-      map = {};
-      byDate.set(rec.dateKey, map);
+    const isRecordedStatus =
+      rec.status === AttendanceStatus.PRESENT ||
+      rec.status === AttendanceStatus.ABSENT ||
+      rec.status === AttendanceStatus.EXCUSED;
+    if (!isRecordedStatus && !rec.morningAdhkar) continue;
+
+    let entry = byDate.get(rec.dateKey);
+    if (!entry) {
+      entry = { records: {}, adhkar: {} };
+      byDate.set(rec.dateKey, entry);
     }
-    map[String(rec.studentId)] = rec.status;
+    if (isRecordedStatus) {
+      entry.records[String(rec.studentId)] = rec.status as RecordedStatusValue;
+    }
+    if (rec.morningAdhkar) {
+      entry.adhkar[String(rec.studentId)] = true;
+    }
   }
 
   // Delete obsolete attendance date documents
@@ -771,15 +872,17 @@ export async function importBackupToMosqueFirestore(
   }
 
   // Write each attendance date document cleanly
-  for (const [dateKey, records] of byDate.entries()) {
+  for (const [dateKey, entry] of byDate.entries()) {
     const ref = doc(db, 'mosques', mosqueId, 'attendance', dateKey);
-    ops.push((b) =>
-      b.set(ref, {
-        dateKey,
-        records,
-        updatedAt: now,
-      })
-    );
+    const docData: Record<string, unknown> = {
+      dateKey,
+      records: entry.records,
+      updatedAt: now,
+    };
+    if (Object.keys(entry.adhkar).length > 0) {
+      docData.adhkar = entry.adhkar;
+    }
+    ops.push((b) => b.set(ref, docData));
   }
 
   // Sync ambassadors
@@ -861,30 +964,42 @@ export async function mergeImportToMosqueFirestore(
   }
 
   const affectedDateSet = new Set(affectedDateKeys);
-  const byDate = new Map<string, Record<string, RecordedStatusValue>>();
+  const byDate = new Map<
+    string,
+    { records: Record<string, RecordedStatusValue>; adhkar: Record<string, boolean> }
+  >();
   for (const rec of allAttendance) {
     if (!affectedDateSet.has(rec.dateKey)) continue;
-    let map = byDate.get(rec.dateKey);
-    if (!map) {
-      map = {};
-      byDate.set(rec.dateKey, map);
+    const isRecordedStatus =
+      rec.status === AttendanceStatus.PRESENT ||
+      rec.status === AttendanceStatus.ABSENT ||
+      rec.status === AttendanceStatus.EXCUSED;
+    if (!isRecordedStatus && !rec.morningAdhkar) continue;
+
+    let entry = byDate.get(rec.dateKey);
+    if (!entry) {
+      entry = { records: {}, adhkar: {} };
+      byDate.set(rec.dateKey, entry);
     }
-    map[String(rec.studentId)] = rec.status;
+    if (isRecordedStatus) {
+      entry.records[String(rec.studentId)] = rec.status as RecordedStatusValue;
+    }
+    if (rec.morningAdhkar) {
+      entry.adhkar[String(rec.studentId)] = true;
+    }
   }
 
-  for (const [dateKey, records] of byDate.entries()) {
+  for (const [dateKey, entry] of byDate.entries()) {
     const ref = doc(db, 'mosques', mosqueId, 'attendance', dateKey);
-    ops.push((b) =>
-      b.set(
-        ref,
-        {
-          dateKey,
-          records,
-          updatedAt: now,
-        },
-        { merge: true }
-      )
-    );
+    const docData: Record<string, unknown> = {
+      dateKey,
+      records: entry.records,
+      updatedAt: now,
+    };
+    if (Object.keys(entry.adhkar).length > 0) {
+      docData.adhkar = entry.adhkar;
+    }
+    ops.push((b) => b.set(ref, docData, { merge: true }));
   }
 
   for (const amb of ambassadorsToUpsert) {

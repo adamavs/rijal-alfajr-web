@@ -9,6 +9,7 @@ import {
   Phone,
   Search,
   Share2,
+  Sun,
   UserPlus,
   X,
 } from 'lucide-react';
@@ -22,6 +23,7 @@ import {
   calculateStudentAllTimeStats,
   compareTodayAttendanceOrder,
   getArabicFirstLetter,
+  getMorningAdhkarFromIndex,
   getStatusFromIndex,
 } from '../utils/stats';
 
@@ -32,10 +34,13 @@ const GROUP_MOVE_DELAY_MS = 180;
 interface TodayViewProps {
   students: Student[];
   attendanceIndex: Map<number, Map<string, 1 | 2 | 3>>;
+  morningAdhkarIndex: Map<number, Set<string>>;
+  enableMorningAdhkar: boolean;
   todayKey: string;
   todayDateLabel: string;
   todayReferenceDate: Date;
   onSetStatus: (studentId: number, dateKey: string, status: AttendanceStatusValue) => void;
+  onToggleMorningAdhkar: (studentId: number, dateKey: string, enabled: boolean) => void;
   onMarkAllPresent: () => void;
   onCopyWhatsApp: () => void;
   onShareReport: () => void;
@@ -45,10 +50,13 @@ interface TodayViewProps {
 export const TodayView: React.FC<TodayViewProps> = ({
   students,
   attendanceIndex,
+  morningAdhkarIndex,
+  enableMorningAdhkar,
   todayKey,
   todayDateLabel,
   todayReferenceDate,
   onSetStatus,
+  onToggleMorningAdhkar,
   onMarkAllPresent,
   onCopyWhatsApp,
   onShareReport,
@@ -194,6 +202,9 @@ export const TodayView: React.FC<TodayViewProps> = ({
   const renderStudentCard = (stats: StudentMonthStats) => {
     const { student } = stats;
     const status = getStatusFromIndex(attendanceIndex, student.id, todayKey);
+    const hasMorningAdhkar =
+      enableMorningAdhkar &&
+      getMorningAdhkarFromIndex(morningAdhkarIndex, student.id, todayKey);
     const streak = stats.currentStreak;
     const initial = getArabicFirstLetter(student.name);
 
@@ -303,8 +314,66 @@ export const TodayView: React.FC<TodayViewProps> = ({
           </div>
         </div>
 
-        {/* 3 Large Clear Status Buttons */}
-        <div className="grid grid-cols-3 gap-2">
+        {/* Morning Adhkar Toggle Chip + 3 Attendance Buttons */}
+        <div className="space-y-2.5">
+          {enableMorningAdhkar && (
+            <button
+              type="button"
+              onClick={() => onToggleMorningAdhkar(student.id, todayKey, !hasMorningAdhkar)}
+              aria-pressed={hasMorningAdhkar}
+              className="font-display flex min-h-[38px] w-full items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-xs font-bold transition-all active:scale-[0.98]"
+              style={
+                hasMorningAdhkar
+                  ? {
+                      backgroundColor: 'var(--gold-container)',
+                      borderColor: 'var(--gold)',
+                      color: 'var(--on-gold-container)',
+                    }
+                  : {
+                      backgroundColor: 'var(--card-elevated)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-muted)',
+                    }
+              }
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <Sun
+                  className="h-4 w-4 shrink-0"
+                  style={{
+                    color: hasMorningAdhkar ? 'var(--gold)' : 'var(--text-muted)',
+                  }}
+                />
+                <span>أذكار الصباح</span>
+              </span>
+
+              <span
+                className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-extrabold"
+                style={
+                  hasMorningAdhkar
+                    ? {
+                        backgroundColor: '#F5C249',
+                        color: '#0B182E',
+                      }
+                    : {
+                        backgroundColor: 'var(--surface)',
+                        color: 'var(--text-muted)',
+                      }
+                }
+              >
+                {hasMorningAdhkar ? (
+                  <>
+                    <Check className="h-3 w-3 shrink-0" />
+                    <span>تمت القراءة</span>
+                  </>
+                ) : (
+                  <span>لم تُقرأ</span>
+                )}
+              </span>
+            </button>
+          )}
+
+          {/* 3 Large Clear Status Buttons */}
+          <div className="grid grid-cols-3 gap-2">
           <button
             type="button"
             onClick={() => handleStatusToggle(student.id, status, AttendanceStatus.PRESENT)}
@@ -373,6 +442,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
             <Clock className="h-4 w-4 shrink-0" />
             <span>بعذر</span>
           </button>
+          </div>
         </div>
       </motion.article>
     );

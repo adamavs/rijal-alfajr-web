@@ -15,6 +15,13 @@ export function buildAttendanceIndex(
 ): Map<number, Map<string, 1 | 2 | 3>> {
   const index = new Map<number, Map<string, 1 | 2 | 3>>();
   for (const rec of attendance) {
+    if (
+      rec.status !== AttendanceStatus.PRESENT &&
+      rec.status !== AttendanceStatus.ABSENT &&
+      rec.status !== AttendanceStatus.EXCUSED
+    ) {
+      continue;
+    }
     let map = index.get(rec.studentId);
     if (!map) {
       map = new Map();
@@ -31,6 +38,33 @@ export function getStatusFromIndex(
   dateKey: string
 ): AttendanceStatusValue {
   return index.get(studentId)?.get(dateKey) ?? AttendanceStatus.EMPTY;
+}
+
+/**
+ * Build fast lookup for Morning Adhkar: studentId -> Set<dateKey> where morningAdhkar === true
+ */
+export function buildMorningAdhkarIndex(
+  attendance: AttendanceRecord[]
+): Map<number, Set<string>> {
+  const index = new Map<number, Set<string>>();
+  for (const rec of attendance) {
+    if (!rec.morningAdhkar) continue;
+    let set = index.get(rec.studentId);
+    if (!set) {
+      set = new Set();
+      index.set(rec.studentId, set);
+    }
+    set.add(rec.dateKey);
+  }
+  return index;
+}
+
+export function getMorningAdhkarFromIndex(
+  index: Map<number, Set<string>>,
+  studentId: number,
+  dateKey: string
+): boolean {
+  return index.get(studentId)?.has(dateKey) ?? false;
 }
 
 /**

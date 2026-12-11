@@ -2,8 +2,8 @@ import {
   Ambassador,
   AttendanceRecord,
   AttendanceStatus,
+  AttendanceStatusValue,
   BackupPayload,
-  RecordedStatusValue,
   Student,
   ThemeMode,
 } from '../types';
@@ -41,11 +41,18 @@ export function buildBackupPayload(data: AppDataState): BackupPayload {
       createdAt: s.createdAt,
     })),
     attendance: data.attendance
-      .filter((a) => a.status === 1 || a.status === 2 || a.status === 3)
+      .filter(
+        (a) =>
+          a.status === 1 ||
+          a.status === 2 ||
+          a.status === 3 ||
+          a.morningAdhkar === true
+      )
       .map((a) => ({
         studentId: a.studentId,
         dateKey: a.dateKey,
         status: a.status,
+        ...(a.morningAdhkar ? { morningAdhkar: true } : {}),
       })),
     ambassadors: (data.ambassadors ?? []).map((amb) => ({
       id: amb.id,
@@ -189,20 +196,23 @@ export function validateAndParseBackup(raw: unknown): BackupParseResult {
     const dateKey = typeof rec.dateKey === 'string' ? rec.dateKey.trim() : '';
     const status = typeof rec.status === 'number' ? Math.trunc(rec.status) : Number(rec.status);
 
+    const morningAdhkar = rec.morningAdhkar === true;
+    const isRecordedStatus =
+      status === AttendanceStatus.PRESENT ||
+      status === AttendanceStatus.ABSENT ||
+      status === AttendanceStatus.EXCUSED;
+
     if (!studentIdSet.has(studentId)) continue;
     if (!isValidDateKey(dateKey)) continue;
-    if (
-      status !== AttendanceStatus.PRESENT &&
-      status !== AttendanceStatus.ABSENT &&
-      status !== AttendanceStatus.EXCUSED
-    ) {
+    if (!isRecordedStatus && !(status === AttendanceStatus.EMPTY && morningAdhkar)) {
       continue;
     }
 
     attendanceMap.set(`${studentId}::${dateKey}`, {
       studentId,
       dateKey,
-      status: status as RecordedStatusValue,
+      status: (isRecordedStatus ? status : AttendanceStatus.EMPTY) as AttendanceStatusValue,
+      ...(morningAdhkar ? { morningAdhkar: true } : {}),
     });
   }
 

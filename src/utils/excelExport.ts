@@ -15,7 +15,9 @@ import {
 } from './dates';
 import {
   buildAttendanceIndex,
+  buildMorningAdhkarIndex,
   calculateStudentMonthStats,
+  getMorningAdhkarFromIndex,
   getRankedMonthStats,
   getStatusFromIndex,
 } from './stats';
@@ -96,12 +98,14 @@ function populateMonthlyMatrixSheet(
   monthIndex: number,
   today: Date,
   titleText: string,
-  exportDateLabel: string
+  exportDateLabel: string,
+  enableMorningAdhkar: boolean = false
 ) {
   const todayKey = toDateKey(today);
   const monthNumber = monthIndex + 1;
   const days = getMonthDays(year, monthIndex, todayKey);
   const index = buildAttendanceIndex(attendance);
+  const adhkarIndex = enableMorningAdhkar ? buildMorningAdhkarIndex(attendance) : null;
 
   const sheetHeaders = [
     '#',
@@ -115,6 +119,7 @@ function populateMonthlyMatrixSheet(
     'الأيام المسجلة',
     'نسبة الالتزام (%)',
     'السلسلة الحالية',
+    ...(enableMorningAdhkar ? ['أذكار الصباح'] : []),
   ];
 
   applyBannerRows(
@@ -148,12 +153,16 @@ function populateMonthlyMatrixSheet(
   sheet.getColumn(summaryStartCol + 3).width = 11;
   sheet.getColumn(summaryStartCol + 4).width = 13;
   sheet.getColumn(summaryStartCol + 5).width = 12;
+  if (enableMorningAdhkar) {
+    sheet.getColumn(summaryStartCol + 6).width = 13;
+  }
 
   const dailyPresentTotals = new Array<number>(days.length).fill(0);
   let grandPresent = 0;
   let grandAbsent = 0;
   let grandExcused = 0;
   let grandRecorded = 0;
+  let grandAdhkar = 0;
 
   students.forEach((student, idx) => {
     const stats = calculateStudentMonthStats(student, index, year, monthIndex, today);
@@ -161,6 +170,16 @@ function populateMonthlyMatrixSheet(
     grandAbsent += stats.absent;
     grandExcused += stats.excused;
     grandRecorded += stats.recorded;
+
+    let studentAdhkar = 0;
+    if (adhkarIndex) {
+      for (const d of days) {
+        if (getMorningAdhkarFromIndex(adhkarIndex, student.id, d.dateKey)) {
+          studentAdhkar++;
+        }
+      }
+      grandAdhkar += studentAdhkar;
+    }
 
     const rowValues: (string | number)[] = [
       idx + 1,
@@ -193,6 +212,9 @@ function populateMonthlyMatrixSheet(
       `${stats.commitment}%`,
       stats.currentStreak
     );
+    if (enableMorningAdhkar) {
+      rowValues.push(studentAdhkar);
+    }
 
     const row = sheet.addRow(rowValues);
     row.height = 24;
@@ -238,6 +260,13 @@ function populateMonthlyMatrixSheet(
         cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: c.font } };
       } else if (colNumber === summaryStartCol + 5) {
         cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FFB77B0C' } };
+      } else if (enableMorningAdhkar && colNumber === summaryStartCol + 6) {
+        if (studentAdhkar > 0) {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } };
+          cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FFB45309' } };
+        } else {
+          cell.font = { name: 'Tajawal', size: 10, color: { argb: 'FF94A3B8' } };
+        }
       }
     });
   });
@@ -257,6 +286,7 @@ function populateMonthlyMatrixSheet(
     grandRecorded,
     `${overallCommitment}%`,
     '-',
+    ...(enableMorningAdhkar ? [grandAdhkar] : []),
   ]);
   totalsRow.height = 28;
   totalsRow.eachCell((cell, colNumber) => {
@@ -291,18 +321,19 @@ function formatDateColHeader(dateKey: string, includeYear: boolean): string {
 
 function collectAllRecordedDateKeys(
   students: Student[],
-  attendance: AttendanceRecord[]
+  attendance: AttendanceRecord[],
+  includeAdhkarDates: boolean = false
 ): string[] {
   const validStudentIds = new Set(students.map((s) => s.id));
   const dateSet = new Set<string>();
 
   for (const rec of attendance) {
     if (!validStudentIds.has(rec.studentId)) continue;
-    if (
-      rec.status !== AttendanceStatus.PRESENT &&
-      rec.status !== AttendanceStatus.ABSENT &&
-      rec.status !== AttendanceStatus.EXCUSED
-    ) {
+    const isRecordedStatus =
+      rec.status === AttendanceStatus.PRESENT ||
+      rec.status === AttendanceStatus.ABSENT ||
+      rec.status === AttendanceStatus.EXCUSED;
+    if (!isRecordedStatus && !(includeAdhkarDates && rec.morningAdhkar)) {
       continue;
     }
     if (/^\d{4}-\d{2}-\d{2}$/.test(rec.dateKey)) {
@@ -318,7 +349,7 @@ function collectAllRecordedDateKeys(
  * for a single mosque:
  * - scope = 'all' (default): collects ALL recorded dates across all months/years chronologically
  * - scope = 'month': exports the currently selected month's days
- * Columns: م | اسم الطالب | الفئة / الملاحظة | الجوال | ...days... | أيام الحضور | أيام الغياب | أيام العذر | نسبة الالتزام %
+ * Columns: م | اسم الطالب | الفئة / الملاحظة | الجوال | ...days... | أيام الحضور | أيام الغياب | أيام العذر | نسبة الالتزام % [| أذكار الصباح]
  */
 export async function exportMonthlyExcel(
   students: Student[],
@@ -326,7 +357,8 @@ export async function exportMonthlyExcel(
   year: number,
   monthIndex: number,
   mosqueName?: string | null,
-  scope: ExcelExportScope = 'all'
+  scope: ExcelExportScope = 'all',
+  enableMorningAdhkar: boolean = false
 ): Promise<string> {
   const today = getTodayDate();
   const todayKey = toDateKey(today);
@@ -334,13 +366,14 @@ export async function exportMonthlyExcel(
   const monthLabel = formatArabicMonthYear(year, monthIndex);
   const exportDateLabel = formatArabicFullDate(today);
   const index = buildAttendanceIndex(attendance);
+  const adhkarIndex = enableMorningAdhkar ? buildMorningAdhkarIndex(attendance) : null;
 
   const mosqueLabel = mosqueName?.trim() || 'رجال الفجر';
 
   const dateKeys: string[] =
     scope === 'month'
       ? getMonthDays(year, monthIndex, todayKey).map((d) => d.dateKey)
-      : collectAllRecordedDateKeys(students, attendance);
+      : collectAllRecordedDateKeys(students, attendance, enableMorningAdhkar);
 
   const firstDateKey = dateKeys[0] ?? null;
   const lastDateKey = dateKeys.length > 0 ? dateKeys[dateKeys.length - 1] : null;
@@ -388,6 +421,7 @@ export async function exportMonthlyExcel(
     'أيام الغياب',
     'أيام العذر',
     'نسبة الالتزام %',
+    ...(enableMorningAdhkar ? ['أذكار الصباح'] : []),
   ];
 
   applyBannerRows(sheet, sheetHeaders.length, mainTitle, metaLine);
@@ -412,7 +446,9 @@ export async function exportMonthlyExcel(
   let grandAbsent = 0;
   let grandExcused = 0;
   let grandRecorded = 0;
+  let grandAdhkar = 0;
 
+  const isSingleDayExport = dateKeys.length === 1;
   const summaryStartCol = 5 + dateKeys.length;
 
   students.forEach((student, idx) => {
@@ -423,6 +459,7 @@ export async function exportMonthlyExcel(
     let studentPresent = 0;
     let studentAbsent = 0;
     let studentExcused = 0;
+    let studentAdhkar = 0;
 
     const rowValues: (string | number)[] = [
       idx + 1,
@@ -449,6 +486,9 @@ export async function exportMonthlyExcel(
       } else {
         rowValues.push('');
       }
+      if (adhkarIndex && getMorningAdhkarFromIndex(adhkarIndex, student.id, dk)) {
+        studentAdhkar++;
+      }
     });
 
     const studentRecorded = studentPresent + studentAbsent + studentExcused;
@@ -459,8 +499,12 @@ export async function exportMonthlyExcel(
     grandAbsent += studentAbsent;
     grandExcused += studentExcused;
     grandRecorded += studentRecorded;
+    grandAdhkar += studentAdhkar;
 
     rowValues.push(studentPresent, studentAbsent, studentExcused, `${commitment}%`);
+    if (enableMorningAdhkar) {
+      rowValues.push(isSingleDayExport ? (studentAdhkar > 0 ? 'نعم' : 'لا') : studentAdhkar);
+    }
 
     const row = sheet.addRow(rowValues);
     row.height = 24;
@@ -503,6 +547,14 @@ export async function exportMonthlyExcel(
         const c = getCommitmentColors(commitment);
         cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: c.fill } };
         cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: c.font } };
+      } else if (enableMorningAdhkar && colNumber === summaryStartCol + 4) {
+        if (studentAdhkar > 0) {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } };
+          cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FFB45309' } };
+        } else {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF8FAFC' } };
+          cell.font = { name: 'Tajawal', size: 10, color: { argb: 'FF94A3B8' } };
+        }
       }
     });
   });
@@ -521,6 +573,7 @@ export async function exportMonthlyExcel(
     grandAbsent,
     grandExcused,
     `${overallCommitment}%`,
+    ...(enableMorningAdhkar ? [grandAdhkar] : []),
   ]);
   totalsRow.height = 28;
   totalsRow.eachCell({ includeEmpty: true }, (cell, colNumber) => {
@@ -548,6 +601,9 @@ export async function exportMonthlyExcel(
   sheet.getColumn(summaryStartCol + 1).width = 12.5;
   sheet.getColumn(summaryStartCol + 2).width = 12.5;
   sheet.getColumn(summaryStartCol + 3).width = 15;
+  if (enableMorningAdhkar) {
+    sheet.getColumn(summaryStartCol + 4).width = 14;
+  }
 
   const buffer = await workbook.xlsx.writeBuffer();
   const blob = new Blob([buffer], {
@@ -597,6 +653,8 @@ export async function exportAllMosquesExcel(
     pageSetup: PRINT_PAGE_SETUP,
   });
 
+  const anyMosqueHasAdhkar = aggregates.some((a) => Boolean(a.mosque.enableMorningAdhkar));
+  const monthDaysForAll = getMonthDays(year, monthIndex, todayKey);
   const totalStudentsAll = aggregates.reduce((s, a) => s + a.students.length, 0);
   const summaryHeaders = [
     '#',
@@ -609,6 +667,7 @@ export async function exportAllMosquesExcel(
     'بعذر / متأخر',
     'الأيام المسجلة',
     'نسبة الالتزام (%)',
+    ...(anyMosqueHasAdhkar ? ['أذكار الصباح'] : []),
   ];
 
   applyBannerRows(
@@ -628,7 +687,19 @@ export async function exportAllMosquesExcel(
     cell.border = THIN_BORDER;
   });
 
-  const summaryWidths = [6, 28, 24, 13, 13, 13, 13, 13, 14, 16];
+  const summaryWidths = [
+    6,
+    28,
+    24,
+    13,
+    13,
+    13,
+    13,
+    13,
+    14,
+    16,
+    ...(anyMosqueHasAdhkar ? [14] : []),
+  ];
   summaryWidths.forEach((w, i) => {
     summarySheet.getColumn(i + 1).width = w;
   });
@@ -638,6 +709,7 @@ export async function exportAllMosquesExcel(
   let grandMonthAbsent = 0;
   let grandMonthExcused = 0;
   let grandMonthRecorded = 0;
+  let grandMonthAdhkar = 0;
 
   interface DetailedStudentRow {
     mosqueName: string;
@@ -650,17 +722,22 @@ export async function exportAllMosquesExcel(
     commitment: number;
     currentStreak: number;
     bestStreak: number;
+    morningAdhkarEnabled: boolean;
+    morningAdhkarCount: number;
   }
 
   const allStudentRows: DetailedStudentRow[] = [];
 
   const mosqueSummaryRows = aggregates.map((agg) => {
     const index = buildAttendanceIndex(agg.attendance);
+    const hasAdhkar = Boolean(agg.mosque.enableMorningAdhkar);
+    const adhkarIndex = hasAdhkar ? buildMorningAdhkarIndex(agg.attendance) : null;
     let presentToday = 0;
     let presentMonth = 0;
     let absentMonth = 0;
     let excusedMonth = 0;
     let recordedMonth = 0;
+    let adhkarMonth = 0;
 
     const ranked = getRankedMonthStats(agg.students, index, year, monthIndex, today);
     for (const st of ranked) {
@@ -671,6 +748,16 @@ export async function exportAllMosquesExcel(
       absentMonth += st.absent;
       excusedMonth += st.excused;
       recordedMonth += st.recorded;
+
+      let stuAdhkar = 0;
+      if (adhkarIndex) {
+        for (const d of monthDaysForAll) {
+          if (getMorningAdhkarFromIndex(adhkarIndex, st.student.id, d.dateKey)) {
+            stuAdhkar++;
+          }
+        }
+        adhkarMonth += stuAdhkar;
+      }
 
       allStudentRows.push({
         mosqueName: agg.mosque.name,
@@ -683,6 +770,8 @@ export async function exportAllMosquesExcel(
         commitment: st.commitment,
         currentStreak: st.currentStreak,
         bestStreak: st.bestStreak,
+        morningAdhkarEnabled: hasAdhkar,
+        morningAdhkarCount: stuAdhkar,
       });
     }
 
@@ -697,6 +786,8 @@ export async function exportAllMosquesExcel(
       absentMonth,
       excusedMonth,
       recordedMonth,
+      adhkarMonth,
+      hasAdhkar,
       commitment,
     };
   });
@@ -713,6 +804,7 @@ export async function exportAllMosquesExcel(
     grandMonthAbsent += m.absentMonth;
     grandMonthExcused += m.excusedMonth;
     grandMonthRecorded += m.recordedMonth;
+    if (m.hasAdhkar) grandMonthAdhkar += m.adhkarMonth;
 
     const row = summarySheet.addRow([
       idx + 1,
@@ -725,6 +817,7 @@ export async function exportAllMosquesExcel(
       m.excusedMonth,
       m.recordedMonth,
       `${m.commitment}%`,
+      ...(anyMosqueHasAdhkar ? [m.hasAdhkar ? m.adhkarMonth : '-'] : []),
     ]);
     row.height = 25;
 
@@ -746,6 +839,9 @@ export async function exportAllMosquesExcel(
         const c = getCommitmentColors(m.commitment);
         cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: c.fill } };
         cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: c.font } };
+      } else if (anyMosqueHasAdhkar && colNumber === 11 && m.hasAdhkar) {
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } };
+        cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FFB45309' } };
       }
     });
   });
@@ -764,6 +860,7 @@ export async function exportAllMosquesExcel(
     grandMonthExcused,
     grandMonthRecorded,
     `${overallCommitmentAll}%`,
+    ...(anyMosqueHasAdhkar ? [grandMonthAdhkar] : []),
   ]);
   grandRow.height = 28;
   grandRow.eachCell((cell, colNumber) => {
@@ -796,6 +893,7 @@ export async function exportAllMosquesExcel(
     'نسبة الالتزام (%)',
     'السلسلة الحالية',
     'أطول سلسلة',
+    ...(anyMosqueHasAdhkar ? ['أذكار الصباح'] : []),
   ];
 
   applyBannerRows(
@@ -815,7 +913,20 @@ export async function exportAllMosquesExcel(
     cell.border = THIN_BORDER;
   });
 
-  const detailWidths = [6, 22, 26, 15, 22, 13, 13, 13, 15, 13, 13];
+  const detailWidths = [
+    6,
+    22,
+    26,
+    15,
+    22,
+    13,
+    13,
+    13,
+    15,
+    13,
+    13,
+    ...(anyMosqueHasAdhkar ? [14] : []),
+  ];
   detailWidths.forEach((w, i) => {
     studentsSheet.getColumn(i + 1).width = w;
   });
@@ -833,6 +944,7 @@ export async function exportAllMosquesExcel(
       `${s.commitment}%`,
       s.currentStreak,
       s.bestStreak,
+      ...(anyMosqueHasAdhkar ? [s.morningAdhkarEnabled ? s.morningAdhkarCount : '-'] : []),
     ]);
     row.height = 24;
 
@@ -858,6 +970,14 @@ export async function exportAllMosquesExcel(
         cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: c.font } };
       } else if (colNumber === 10 || colNumber === 11) {
         cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FFB77B0C' } };
+      } else if (
+        anyMosqueHasAdhkar &&
+        colNumber === 12 &&
+        s.morningAdhkarEnabled &&
+        s.morningAdhkarCount > 0
+      ) {
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } };
+        cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FFB45309' } };
       }
     });
   });
@@ -880,7 +1000,8 @@ export async function exportAllMosquesExcel(
       monthIndex,
       today,
       `تقرير حضور وغياب صلاة الفجر — ${agg.mosque.name} (${monthLabel})`,
-      exportDateLabel
+      exportDateLabel,
+      Boolean(agg.mosque.enableMorningAdhkar)
     );
   });
 
