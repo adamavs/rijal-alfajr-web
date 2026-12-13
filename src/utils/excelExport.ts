@@ -90,6 +90,16 @@ function sanitizeSheetName(raw: string, usedNames: Set<string>): string {
   return candidate;
 }
 
+function compareExcelStudentRows(
+  a: { present: number; adhkar: number; name: string },
+  b: { present: number; adhkar: number; name: string },
+  useMorningAdhkarTieBreaker: boolean
+): number {
+  if (b.present !== a.present) return b.present - a.present;
+  if (useMorningAdhkarTieBreaker && b.adhkar !== a.adhkar) return b.adhkar - a.adhkar;
+  return a.name.localeCompare(b.name, 'ar');
+}
+
 function populateMonthlyMatrixSheet(
   sheet: ExcelJS.Worksheet,
   students: Student[],
@@ -164,7 +174,7 @@ function populateMonthlyMatrixSheet(
   let grandRecorded = 0;
   let grandAdhkar = 0;
 
-  students.forEach((student, idx) => {
+  const preparedRows = students.map((student) => {
     const stats = calculateStudentMonthStats(student, index, year, monthIndex, today);
     grandPresent += stats.present;
     grandAbsent += stats.absent;
@@ -181,37 +191,54 @@ function populateMonthlyMatrixSheet(
       grandAdhkar += studentAdhkar;
     }
 
-    const rowValues: (string | number)[] = [
-      idx + 1,
-      student.name,
-      student.phone || '-',
-      student.note || '-',
-    ];
-
     const statusesForRow: number[] = [];
+    const dayLabels: string[] = [];
     days.forEach((d, dIdx) => {
       const st = getStatusFromIndex(index, student.id, d.dateKey);
       statusesForRow.push(st);
       if (st === AttendanceStatus.PRESENT) {
         dailyPresentTotals[dIdx]++;
-        rowValues.push('حاضر');
+        dayLabels.push('حاضر');
       } else if (st === AttendanceStatus.ABSENT) {
-        rowValues.push('غائب');
+        dayLabels.push('غائب');
       } else if (st === AttendanceStatus.EXCUSED) {
-        rowValues.push('بعذر');
+        dayLabels.push('بعذر');
       } else {
-        rowValues.push('-');
+        dayLabels.push('-');
       }
     });
 
-    rowValues.push(
+    return {
+      student,
+      stats,
+      studentAdhkar,
+      statusesForRow,
+      dayLabels,
+    };
+  });
+
+  preparedRows.sort((a, b) =>
+    compareExcelStudentRows(
+      { present: a.stats.present, adhkar: a.studentAdhkar, name: a.student.name },
+      { present: b.stats.present, adhkar: b.studentAdhkar, name: b.student.name },
+      enableMorningAdhkar
+    )
+  );
+
+  preparedRows.forEach(({ student, stats, studentAdhkar, statusesForRow, dayLabels }, idx) => {
+    const rowValues: (string | number)[] = [
+      idx + 1,
+      student.name,
+      student.phone || '-',
+      student.note || '-',
+      ...dayLabels,
       stats.present,
       stats.absent,
       stats.excused,
       stats.recorded,
       `${stats.commitment}%`,
-      stats.currentStreak
-    );
+      stats.currentStreak,
+    ];
     if (enableMorningAdhkar) {
       rowValues.push(studentAdhkar);
     }
@@ -451,7 +478,7 @@ export async function exportMonthlyExcel(
   const isSingleDayExport = dateKeys.length === 1;
   const summaryStartCol = 5 + dateKeys.length;
 
-  students.forEach((student, idx) => {
+  const preparedRows = students.map((student) => {
     if (student.name.length > maxNameLen) maxNameLen = student.name.length;
     if (student.note.length > maxNoteLen) maxNoteLen = student.note.length;
     if (student.phone.length > maxPhoneLen) maxPhoneLen = student.phone.length;
@@ -461,14 +488,8 @@ export async function exportMonthlyExcel(
     let studentExcused = 0;
     let studentAdhkar = 0;
 
-    const rowValues: (string | number)[] = [
-      idx + 1,
-      student.name,
-      student.note || '',
-      student.phone || '',
-    ];
-
     const statusesForRow: number[] = [];
+    const daySymbols: string[] = [];
 
     dateKeys.forEach((dk, dIdx) => {
       const st = getStatusFromIndex(index, student.id, dk);
@@ -476,15 +497,15 @@ export async function exportMonthlyExcel(
       if (st === AttendanceStatus.PRESENT) {
         studentPresent++;
         dailyPresentTotals[dIdx]++;
-        rowValues.push('ح');
+        daySymbols.push('ح');
       } else if (st === AttendanceStatus.ABSENT) {
         studentAbsent++;
-        rowValues.push('غ');
+        daySymbols.push('غ');
       } else if (st === AttendanceStatus.EXCUSED) {
         studentExcused++;
-        rowValues.push('ع');
+        daySymbols.push('ع');
       } else {
-        rowValues.push('');
+        daySymbols.push('');
       }
       if (adhkarIndex && getMorningAdhkarFromIndex(adhkarIndex, student.id, dk)) {
         studentAdhkar++;
@@ -501,63 +522,108 @@ export async function exportMonthlyExcel(
     grandRecorded += studentRecorded;
     grandAdhkar += studentAdhkar;
 
-    rowValues.push(studentPresent, studentAbsent, studentExcused, `${commitment}%`);
-    if (enableMorningAdhkar) {
-      rowValues.push(isSingleDayExport ? (studentAdhkar > 0 ? 'نعم' : 'لا') : studentAdhkar);
-    }
-
-    const row = sheet.addRow(rowValues);
-    row.height = 24;
-
-    row.eachCell({ includeEmpty: true }, (cell, colNumber) => {
-      cell.border = THIN_BORDER;
-      cell.font = { name: 'Tajawal', size: 10, color: { argb: 'FF0D1B2E' } };
-      cell.alignment = { horizontal: 'center', vertical: 'middle' };
-
-      if (colNumber === 2 || colNumber === 3) {
-        cell.alignment = { horizontal: 'right', vertical: 'middle' };
-      }
-      if (colNumber === 2) {
-        cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FF0D1B2E' } };
-      }
-
-      if (colNumber >= 5 && colNumber < summaryStartCol) {
-        const st = statusesForRow[colNumber - 5];
-        if (st === AttendanceStatus.PRESENT) {
-          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDCFCE7' } };
-          cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FF15803D' } };
-        } else if (st === AttendanceStatus.ABSENT) {
-          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEE2E2' } };
-          cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FFDC2626' } };
-        } else if (st === AttendanceStatus.EXCUSED) {
-          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } };
-          cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FFB45309' } };
-        } else {
-          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF8FAFC' } };
-        }
-      }
-
-      if (colNumber === summaryStartCol) {
-        cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FF15803D' } };
-      } else if (colNumber === summaryStartCol + 1) {
-        cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FFDC2626' } };
-      } else if (colNumber === summaryStartCol + 2) {
-        cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FFB45309' } };
-      } else if (colNumber === summaryStartCol + 3) {
-        const c = getCommitmentColors(commitment);
-        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: c.fill } };
-        cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: c.font } };
-      } else if (enableMorningAdhkar && colNumber === summaryStartCol + 4) {
-        if (studentAdhkar > 0) {
-          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } };
-          cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FFB45309' } };
-        } else {
-          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF8FAFC' } };
-          cell.font = { name: 'Tajawal', size: 10, color: { argb: 'FF94A3B8' } };
-        }
-      }
-    });
+    return {
+      student,
+      studentPresent,
+      studentAbsent,
+      studentExcused,
+      studentAdhkar,
+      commitment,
+      statusesForRow,
+      daySymbols,
+    };
   });
+
+  preparedRows.sort((a, b) =>
+    compareExcelStudentRows(
+      { present: a.studentPresent, adhkar: a.studentAdhkar, name: a.student.name },
+      { present: b.studentPresent, adhkar: b.studentAdhkar, name: b.student.name },
+      enableMorningAdhkar
+    )
+  );
+
+  preparedRows.forEach(
+    (
+      {
+        student,
+        studentPresent,
+        studentAbsent,
+        studentExcused,
+        studentAdhkar,
+        commitment,
+        statusesForRow,
+        daySymbols,
+      },
+      idx
+    ) => {
+      const rowValues: (string | number)[] = [
+        idx + 1,
+        student.name,
+        student.note || '',
+        student.phone || '',
+        ...daySymbols,
+        studentPresent,
+        studentAbsent,
+        studentExcused,
+        `${commitment}%`,
+      ];
+      if (enableMorningAdhkar) {
+        rowValues.push(isSingleDayExport ? (studentAdhkar > 0 ? 'نعم' : 'لا') : studentAdhkar);
+      }
+
+      const row = sheet.addRow(rowValues);
+      row.height = 24;
+
+      row.eachCell({ includeEmpty: true }, (cell, colNumber) => {
+        cell.border = THIN_BORDER;
+        cell.font = { name: 'Tajawal', size: 10, color: { argb: 'FF0D1B2E' } };
+        cell.alignment = { horizontal: 'center', vertical: 'middle' };
+
+        if (colNumber === 2 || colNumber === 3) {
+          cell.alignment = { horizontal: 'right', vertical: 'middle' };
+        }
+        if (colNumber === 2) {
+          cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FF0D1B2E' } };
+        }
+
+        if (colNumber >= 5 && colNumber < summaryStartCol) {
+          const st = statusesForRow[colNumber - 5];
+          if (st === AttendanceStatus.PRESENT) {
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDCFCE7' } };
+            cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FF15803D' } };
+          } else if (st === AttendanceStatus.ABSENT) {
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEE2E2' } };
+            cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FFDC2626' } };
+          } else if (st === AttendanceStatus.EXCUSED) {
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } };
+            cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FFB45309' } };
+          } else {
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF8FAFC' } };
+          }
+        }
+
+        if (colNumber === summaryStartCol) {
+          cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FF15803D' } };
+        } else if (colNumber === summaryStartCol + 1) {
+          cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FFDC2626' } };
+        } else if (colNumber === summaryStartCol + 2) {
+          cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FFB45309' } };
+        } else if (colNumber === summaryStartCol + 3) {
+          const c = getCommitmentColors(commitment);
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: c.fill } };
+          cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: c.font } };
+        } else if (enableMorningAdhkar && colNumber === summaryStartCol + 4) {
+          if (studentAdhkar > 0) {
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } };
+            cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FFB45309' } };
+          } else {
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF8FAFC' } };
+            cell.font = { name: 'Tajawal', size: 10, color: { argb: 'FF94A3B8' } };
+          }
+        }
+      });
+    }
+  );
 
   const overallCommitment =
     grandRecorded > 0 ? Math.floor((grandPresent * 100) / grandRecorded) : 0;
@@ -930,6 +996,22 @@ export async function exportAllMosquesExcel(
   detailWidths.forEach((w, i) => {
     studentsSheet.getColumn(i + 1).width = w;
   });
+
+  allStudentRows.sort((a, b) =>
+    compareExcelStudentRows(
+      {
+        present: a.present,
+        adhkar: a.morningAdhkarEnabled ? a.morningAdhkarCount : -1,
+        name: a.studentName,
+      },
+      {
+        present: b.present,
+        adhkar: b.morningAdhkarEnabled ? b.morningAdhkarCount : -1,
+        name: b.studentName,
+      },
+      anyMosqueHasAdhkar
+    )
+  );
 
   allStudentRows.forEach((s, idx) => {
     const row = studentsSheet.addRow([
