@@ -66,19 +66,17 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
       {/* All-Time Stats Banner */}
       <section className="fajr-banner-gradient relative overflow-hidden rounded-3xl p-5 text-white shadow-lg sm:p-6">
         <div className="relative z-10 space-y-5">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
-              <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-white/12 text-[#F5C249]">
-                <Trophy className="h-6 w-6" />
-              </div>
-              <div>
-                <p className="font-display text-xs font-semibold text-[#FFE199]">
-                  الترتيب الشامل · جميع الشهور
-                </p>
-                <h2 className="font-display text-xl font-extrabold text-white sm:text-2xl">
-                  أبطال الفجر
-                </h2>
-              </div>
+          <div className="flex items-center gap-3">
+            <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-white/12 text-[#F5C249]">
+              <Trophy className="h-6 w-6" />
+            </div>
+            <div>
+              <p className="font-display text-xs font-semibold text-[#FFE199]">
+                الترتيب الشامل · جميع الشهور
+              </p>
+              <h2 className="font-display text-xl font-extrabold text-white sm:text-2xl">
+                أبطال الفجر
+              </h2>
             </div>
           </div>
 

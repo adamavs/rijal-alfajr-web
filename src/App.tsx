@@ -12,6 +12,7 @@ import {
   DeviceDoc,
   MosqueAggregate,
   MosqueDoc,
+  PrizeWinner,
   Student,
   ThemeMode,
 } from './types';
@@ -55,9 +56,12 @@ import {
   parseExcelWorkbook,
 } from './utils/excelImport';
 import {
+  addPrizeWinnerInFirestore,
+  clearPrizeWinnersInFirestore,
   deleteAmbassadorFromFirestore,
   deleteDeviceRecordInFirestore,
   deleteMosqueCompletely,
+  deletePrizeWinnerFromFirestore,
   deleteStudentFromFirestore,
   forceLogoutDeviceInFirestore,
   importBackupToMosqueFirestore,
@@ -76,8 +80,10 @@ import {
   subscribeMosqueBySupervisorEmail,
   subscribeMosqueData,
   subscribeMosqueDevices,
+  subscribeMosquePrizeWinners,
   subscribeSingleDevice,
   updateMosqueMorningAdhkar,
+  updateMosquePrizeWheel,
   upsertAmbassadorInFirestore,
   upsertStudentInFirestore,
 } from './services/firestoreService';
@@ -107,6 +113,7 @@ import { AddMosqueModal } from './components/AddMosqueModal';
 import { EditMosqueModal } from './components/EditMosqueModal';
 import { MosqueDevicesModal } from './components/MosqueDevicesModal';
 import { ExcelImportModal } from './components/ExcelImportModal';
+import { PrizeWheelView } from './components/PrizeWheelView';
 
 function getInitialMosqueFromSession(session: CachedSession | null): MosqueDoc | null {
   if (!session?.mosqueId) return null;
@@ -115,6 +122,7 @@ function getInitialMosqueFromSession(session: CachedSession | null): MosqueDoc |
     name: session.mosqueName ?? 'المسجد',
     supervisorEmail: session.email,
     enableMorningAdhkar: Boolean(session.enableMorningAdhkar),
+    enablePrizeWheel: Boolean(session.enablePrizeWheel),
     createdAt: 0,
     lastSyncAt: 0,
   };
@@ -195,6 +203,13 @@ export default function App() {
   const [parsedExcelWorkbook, setParsedExcelWorkbook] = useState<ParsedExcelWorkbook | null>(null);
   const [isImportingExcel, setIsImportingExcel] = useState(false);
 
+  // Automatically fall back to 'today' if Prize Wheel is disabled for the active mosque
+  useEffect(() => {
+    if (!activeMosque?.enablePrizeWheel && activeTab === 'prize_wheel') {
+      setActiveTab('today');
+    }
+  }, [activeMosque?.enablePrizeWheel, activeTab]);
+
   // Toast
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -274,6 +289,7 @@ export default function App() {
           mosqueId: currentMosque?.id ?? null,
           mosqueName: currentMosque?.name ?? null,
           enableMorningAdhkar: Boolean(currentMosque?.enableMorningAdhkar),
+          enablePrizeWheel: Boolean(currentMosque?.enablePrizeWheel),
         };
         setSession(nextSession);
         saveCachedSession(nextSession);
@@ -318,6 +334,7 @@ export default function App() {
               mosqueId: mosque.id,
               mosqueName: mosque.name,
               enableMorningAdhkar: Boolean(mosque.enableMorningAdhkar),
+              enablePrizeWheel: Boolean(mosque.enablePrizeWheel),
             };
             setSession(nextSession);
             saveCachedSession(nextSession);
@@ -352,6 +369,7 @@ export default function App() {
       setPendingFlag('active_students', false);
       setPendingFlag('active_attendance', false);
       setPendingFlag('active_ambassadors', false);
+      setPendingFlag('active_prize_winners', false);
       return;
     }
 
@@ -361,6 +379,7 @@ export default function App() {
     let latestStudents: Student[] | null = null;
     let latestAttendance: AttendanceRecord[] | null = null;
     let latestAmbassadors: Ambassador[] | null = null;
+    let latestPrizeWinners: PrizeWinner[] | null = null;
 
     const unsubMain = subscribeMosqueData(
       mosqueId,
@@ -372,6 +391,7 @@ export default function App() {
             students,
             attendance: latestAttendance ?? prev.attendance,
             ambassadors: latestAmbassadors ?? prev.ambassadors,
+            prizeWinners: latestPrizeWinners ?? prev.prizeWinners ?? [],
           };
           saveMosqueLocalCache(mosqueId, next);
           return next;
@@ -385,6 +405,7 @@ export default function App() {
             students: latestStudents ?? prev.students,
             attendance,
             ambassadors: latestAmbassadors ?? prev.ambassadors,
+            prizeWinners: latestPrizeWinners ?? prev.prizeWinners ?? [],
           };
           saveMosqueLocalCache(mosqueId, next);
           return next;
@@ -405,6 +426,28 @@ export default function App() {
             students: latestStudents ?? prev.students,
             attendance: latestAttendance ?? prev.attendance,
             ambassadors,
+            prizeWinners: latestPrizeWinners ?? prev.prizeWinners ?? [],
+          };
+          saveMosqueLocalCache(mosqueId, next);
+          return next;
+        });
+      },
+      () => {
+        // Keep local cache intact if Firestore reports transient error
+      }
+    );
+
+    const unsubPrizeWinners = subscribeMosquePrizeWinners(
+      mosqueId,
+      (prizeWinners, pending) => {
+        latestPrizeWinners = prizeWinners;
+        setPendingFlag('active_prize_winners', pending);
+        setData((prev) => {
+          const next: AppDataState = {
+            students: latestStudents ?? prev.students,
+            attendance: latestAttendance ?? prev.attendance,
+            ambassadors: latestAmbassadors ?? prev.ambassadors,
+            prizeWinners,
           };
           saveMosqueLocalCache(mosqueId, next);
           return next;
@@ -418,6 +461,7 @@ export default function App() {
     return () => {
       unsubMain();
       unsubAmbassadors();
+      unsubPrizeWinners();
     };
   }, [activeMosque?.id, setPendingFlag]);
 
@@ -645,6 +689,7 @@ export default function App() {
           mosqueId: mosque.id,
           mosqueName: mosque.name,
           enableMorningAdhkar: Boolean(mosque.enableMorningAdhkar),
+          enablePrizeWheel: Boolean(mosque.enablePrizeWheel),
         };
         setSession(updatedSession);
         saveCachedSession(updatedSession);
@@ -661,6 +706,7 @@ export default function App() {
         mosqueId: null,
         mosqueName: null,
         enableMorningAdhkar: false,
+        enablePrizeWheel: false,
       };
       setSession(updatedSession);
       saveCachedSession(updatedSession);
@@ -796,6 +842,90 @@ export default function App() {
     },
     [showToast]
   );
+
+  const handleToggleMosquePrizeWheel = useCallback(
+    async (mosque: MosqueDoc, enabled: boolean) => {
+      setAllMosques((prev) =>
+        prev.map((m) => (m.id === mosque.id ? { ...m, enablePrizeWheel: enabled } : m))
+      );
+      if (activeMosqueRef.current?.id === mosque.id) {
+        setActiveMosque((prev) => (prev ? { ...prev, enablePrizeWheel: enabled } : prev));
+        if (!enabled) {
+          setActiveTab((prev) => (prev === 'prize_wheel' ? 'today' : prev));
+        }
+      }
+      try {
+        await updateMosquePrizeWheel(mosque.id, enabled);
+        showToast(
+          enabled
+            ? `تم تفعيل دولاب القرعة لـ «${mosque.name}».`
+            : `تم إيقاف دولاب القرعة لـ «${mosque.name}».`,
+          'info'
+        );
+      } catch {
+        showToast('تعذّر تحديث إعداد دولاب القرعة، يرجى المحاولة مرة أخرى.', 'error');
+      }
+    },
+    [showToast]
+  );
+
+  const handleAddPrizeWinner = useCallback(
+    (winner: PrizeWinner) => {
+      const mosqueId = activeMosqueRef.current?.id;
+      if (!mosqueId) return;
+
+      setData((prev) => {
+        const next: AppDataState = {
+          ...prev,
+          prizeWinners: [winner, ...(prev.prizeWinners ?? [])],
+        };
+        saveMosqueLocalCache(mosqueId, next);
+        return next;
+      });
+
+      addPrizeWinnerInFirestore(mosqueId, winner);
+      showToast(`تم اعتماد الفائز «${winner.studentName}» وحفظه في السجل.`, 'success');
+    },
+    [showToast]
+  );
+
+  const handleDeletePrizeWinner = useCallback(
+    (winnerId: string) => {
+      const mosqueId = activeMosqueRef.current?.id;
+      if (!mosqueId) return;
+
+      setData((prev) => {
+        const next: AppDataState = {
+          ...prev,
+          prizeWinners: (prev.prizeWinners ?? []).filter((w) => w.id !== winnerId),
+        };
+        saveMosqueLocalCache(mosqueId, next);
+        return next;
+      });
+
+      deletePrizeWinnerFromFirestore(mosqueId, winnerId);
+      showToast('تم حذف السجل من قائمة الفائزين.', 'info');
+    },
+    [showToast]
+  );
+
+  const handleClearPrizeWinners = useCallback(() => {
+    const mosqueId = activeMosqueRef.current?.id;
+    if (!mosqueId) return;
+
+    const currentIds = (data.prizeWinners ?? []).map((w) => w.id);
+    setData((prev) => {
+      const next: AppDataState = {
+        ...prev,
+        prizeWinners: [],
+      };
+      saveMosqueLocalCache(mosqueId, next);
+      return next;
+    });
+
+    clearPrizeWinnersInFirestore(mosqueId, currentIds);
+    showToast('تمت إعادة ضبط قائمة الفائزين بنجاح.', 'info');
+  }, [data.prizeWinners, showToast]);
 
   // =========================================================================
   // Attendance & Morning Adhkar Actions (Optimistic Local + Offline-First Firestore)
@@ -1497,6 +1627,7 @@ export default function App() {
             onCopyMosqueCredentials={handleCopyMosqueCredentials}
             onOpenMosqueDevices={(m) => setViewingDevicesMosqueId(m.id)}
             onToggleMorningAdhkar={handleToggleMosqueMorningAdhkar}
+            onTogglePrizeWheel={handleToggleMosquePrizeWheel}
             onExportAllExcel={handleExportAllMosquesExcel}
             isExportingExcel={isExportingAllExcel}
           />
@@ -1605,6 +1736,7 @@ export default function App() {
           onChangeTab={setActiveTab}
           studentCount={data.students.length}
           ambassadorCount={data.ambassadors.length}
+          enablePrizeWheel={Boolean(activeMosque?.enablePrizeWheel)}
           theme={theme}
         />
 
@@ -1662,6 +1794,20 @@ export default function App() {
               onSetAmbassadorCount={handleSetAmbassadorCount}
               onCopyWhatsApp={handleCopyAmbassadorsWhatsApp}
               onExportExcel={handleExportAmbassadorsExcel}
+            />
+          )}
+
+          {activeTab === 'prize_wheel' && Boolean(activeMosque?.enablePrizeWheel) && (
+            <PrizeWheelView
+              mosqueName={activeMosque?.name ?? 'المسجد'}
+              students={data.students}
+              attendanceIndex={attendanceIndex}
+              todayKey={todayKey}
+              todayReferenceDate={todayDate}
+              prizeWinners={data.prizeWinners ?? []}
+              onAddWinner={handleAddPrizeWinner}
+              onDeleteWinner={handleDeletePrizeWinner}
+              onClearWinners={handleClearPrizeWinners}
             />
           )}
 

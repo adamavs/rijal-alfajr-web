@@ -32,6 +32,15 @@ export interface Ambassador {
   createdAt: number;
 }
 
+export interface PrizeWinner {
+  id: string;
+  studentId: number;
+  studentName: string;
+  dateKey: string; // Gregorian "YYYY-MM-DD"
+  wonAt: number; // epoch ms
+  prizeNote?: string;
+}
+
 export interface BackupPayload {
   app: 'rijal_al_fajr';
   version: 1;
@@ -39,6 +48,7 @@ export interface BackupPayload {
   students: Student[];
   attendance: AttendanceRecord[];
   ambassadors?: Ambassador[];
+  prizeWinners?: PrizeWinner[];
 }
 
 export interface StudentMonthStats {
@@ -52,7 +62,13 @@ export interface StudentMonthStats {
   bestStreak: number;
 }
 
-export type ActiveTab = 'today' | 'month' | 'heroes' | 'ambassadors' | 'students';
+export type ActiveTab =
+  | 'today'
+  | 'month'
+  | 'heroes'
+  | 'ambassadors'
+  | 'prize_wheel'
+  | 'students';
 export type ThemeMode = 'dark' | 'light';
 
 export type UserRole = 'super_admin' | 'supervisor';
@@ -63,6 +79,7 @@ export interface MosqueDoc {
   supervisorEmail: string;
   supervisorPassword?: string;
   enableMorningAdhkar?: boolean;
+  enablePrizeWheel?: boolean;
   createdAt: number;
   lastSyncAt: number;
 }
@@ -94,4 +111,5 @@ export interface CachedSession {
   mosqueId: string | null;
   mosqueName: string | null;
   enableMorningAdhkar?: boolean;
+  enablePrizeWheel?: boolean;
 }

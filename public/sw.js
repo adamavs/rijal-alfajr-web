@@ -1,4 +1,4 @@
-const CACHE_NAME = 'rijal-al-fajr-v16';
+const CACHE_NAME = 'rijal-al-fajr-v18';
 const CORE_ASSETS = [
   './',
   './index.html',

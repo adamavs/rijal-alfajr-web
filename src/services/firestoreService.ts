@@ -25,6 +25,7 @@ import {
   CachedSession,
   DeviceDoc,
   MosqueDoc,
+  PrizeWinner,
   RecordedStatusValue,
   Student,
 } from '../types';
@@ -52,6 +53,7 @@ export function loadCachedSession(): CachedSession | null {
       mosqueId: typeof parsed.mosqueId === 'string' ? parsed.mosqueId : null,
       mosqueName: typeof parsed.mosqueName === 'string' ? parsed.mosqueName : null,
       enableMorningAdhkar: Boolean(parsed.enableMorningAdhkar),
+      enablePrizeWheel: Boolean(parsed.enablePrizeWheel),
     };
   } catch {
     return null;
@@ -76,6 +78,7 @@ export function loadMosqueLocalCache(mosqueId: string): AppDataState {
     if (!raw) return createEmptyAppDataState();
     const parsed = JSON.parse(raw) as Partial<AppDataState>;
     const rawAmbassadors = Array.isArray(parsed.ambassadors) ? parsed.ambassadors : [];
+    const rawPrizeWinners = Array.isArray(parsed.prizeWinners) ? parsed.prizeWinners : [];
     return {
       students: Array.isArray(parsed.students) ? parsed.students : [],
       attendance: Array.isArray(parsed.attendance) ? parsed.attendance : [],
@@ -86,6 +89,13 @@ export function loadMosqueLocalCache(mosqueId: string): AppDataState {
             ? Math.max(0, Math.trunc(a.count))
             : 0,
       })),
+      prizeWinners: rawPrizeWinners.filter(
+        (w): w is PrizeWinner =>
+          Boolean(w) &&
+          typeof w.id === 'string' &&
+          typeof w.studentName === 'string' &&
+          typeof w.dateKey === 'string'
+      ),
     };
   } catch {
     return createEmptyAppDataState();
@@ -126,6 +136,7 @@ export function parseMosqueDoc(id: string, data: DocumentData): MosqueDoc {
     supervisorPassword:
       typeof data.supervisorPassword === 'string' ? data.supervisorPassword : '',
     enableMorningAdhkar: Boolean(data.enableMorningAdhkar),
+    enablePrizeWheel: Boolean(data.enablePrizeWheel),
     createdAt: toEpochMillis(data.createdAt, now),
     lastSyncAt: toEpochMillis(data.lastSyncAt, toEpochMillis(data.createdAt, now)),
   };
@@ -355,6 +366,34 @@ export function subscribeMosqueData(
   };
 }
 
+export function parsePrizeWinnersSnapshot(snap: QuerySnapshot<DocumentData>): PrizeWinner[] {
+  const list: PrizeWinner[] = [];
+  for (const d of snap.docs) {
+    const raw = d.data();
+    const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : d.id;
+    const studentId =
+      typeof raw.studentId === 'number' && Number.isFinite(raw.studentId)
+        ? Math.trunc(raw.studentId)
+        : Number.parseInt(String(raw.studentId ?? 0), 10);
+    const studentName = typeof raw.studentName === 'string' ? raw.studentName.trim() : '';
+    const dateKey = typeof raw.dateKey === 'string' ? raw.dateKey.trim() : '';
+    if (!id || !studentName || !isValidDateKey(dateKey) || !Number.isFinite(studentId) || studentId <= 0) {
+      continue;
+    }
+    const prizeNote = typeof raw.prizeNote === 'string' ? raw.prizeNote.trim() : '';
+    list.push({
+      id,
+      studentId,
+      studentName,
+      dateKey,
+      wonAt: toEpochMillis(raw.wonAt, Date.now()),
+      ...(prizeNote ? { prizeNote } : {}),
+    });
+  }
+  list.sort((a, b) => b.wonAt - a.wonAt);
+  return list;
+}
+
 export function subscribeMosqueAmbassadors(
   mosqueId: string,
   onAmbassadors: (ambassadors: Ambassador[], hasPendingWrites: boolean) => void,
@@ -365,6 +404,21 @@ export function subscribeMosqueAmbassadors(
     { includeMetadataChanges: true },
     (snap) => {
       onAmbassadors(parseAmbassadorsSnapshot(snap), snap.metadata.hasPendingWrites);
+    },
+    (error) => onError(error)
+  );
+}
+
+export function subscribeMosquePrizeWinners(
+  mosqueId: string,
+  onWinners: (winners: PrizeWinner[], hasPendingWrites: boolean) => void,
+  onError: (err: Error) => void
+): Unsubscribe {
+  return onSnapshot(
+    collection(db, 'mosques', mosqueId, 'prizeWinners'),
+    { includeMetadataChanges: true },
+    (snap) => {
+      onWinners(parsePrizeWinnersSnapshot(snap), snap.metadata.hasPendingWrites);
     },
     (error) => onError(error)
   );
@@ -392,6 +446,7 @@ export async function createMosqueDocument(
     supervisorEmail: normalizedEmail,
     supervisorPassword,
     enableMorningAdhkar: false,
+    enablePrizeWheel: false,
     createdAt: now,
     lastSyncAt: now,
   });
@@ -401,6 +456,7 @@ export async function createMosqueDocument(
     supervisorEmail: normalizedEmail,
     supervisorPassword,
     enableMorningAdhkar: false,
+    enablePrizeWheel: false,
     createdAt: now,
     lastSyncAt: now,
   };
@@ -454,6 +510,26 @@ export async function updateMosqueMorningAdhkar(
   }
 }
 
+export async function updateMosquePrizeWheel(
+  mosqueId: string,
+  enabled: boolean
+): Promise<void> {
+  const mosqueRef = doc(db, 'mosques', mosqueId);
+  const writePromise = setDoc(
+    mosqueRef,
+    {
+      enablePrizeWheel: enabled,
+      lastSyncAt: Date.now(),
+    },
+    { merge: true }
+  );
+  if (typeof navigator === 'undefined' || navigator.onLine) {
+    await writePromise;
+  } else {
+    writePromise.catch(() => {});
+  }
+}
+
 /**
  * Deletes all documents in mosques/{mosqueId}/students and mosques/{mosqueId}/attendance
  * using chunked writeBatch operations, then deletes mosques/{mosqueId} itself and local mirror.
@@ -463,22 +539,31 @@ export async function deleteMosqueCompletely(mosqueId: string): Promise<void> {
   const attendanceCol = collection(db, 'mosques', mosqueId, 'attendance');
   const ambassadorsCol = collection(db, 'mosques', mosqueId, 'ambassadors');
   const ambassadorLogsCol = collection(db, 'mosques', mosqueId, 'ambassadorLogs');
+  const prizeWinnersCol = collection(db, 'mosques', mosqueId, 'prizeWinners');
   const devicesCol = collection(db, 'mosques', mosqueId, 'devices');
 
-  const [studentsSnap, attendanceSnap, ambassadorsSnap, ambassadorLogsSnap, devicesSnap] =
-    await Promise.all([
-      getDocs(studentsCol),
-      getDocs(attendanceCol),
-      getDocs(ambassadorsCol),
-      getDocs(ambassadorLogsCol),
-      getDocs(devicesCol),
-    ]);
+  const [
+    studentsSnap,
+    attendanceSnap,
+    ambassadorsSnap,
+    ambassadorLogsSnap,
+    prizeWinnersSnap,
+    devicesSnap,
+  ] = await Promise.all([
+    getDocs(studentsCol),
+    getDocs(attendanceCol),
+    getDocs(ambassadorsCol),
+    getDocs(ambassadorLogsCol),
+    getDocs(prizeWinnersCol),
+    getDocs(devicesCol),
+  ]);
 
   const refsToDelete = [
     ...studentsSnap.docs.map((d) => d.ref),
     ...attendanceSnap.docs.map((d) => d.ref),
     ...ambassadorsSnap.docs.map((d) => d.ref),
     ...ambassadorLogsSnap.docs.map((d) => d.ref),
+    ...prizeWinnersSnap.docs.map((d) => d.ref),
     ...devicesSnap.docs.map((d) => d.ref),
     doc(db, 'mosques', mosqueId),
   ];
@@ -795,8 +880,48 @@ export function deleteAmbassadorFromFirestore(mosqueId: string, ambassadorId: nu
   touchMosqueLastSync(mosqueId).catch(() => {});
 }
 
+// ============================================================================
+// Prize Wheel Winners (دولاب القرعة) Firestore Mutations (Offline-First)
+// ============================================================================
+
+export function addPrizeWinnerInFirestore(mosqueId: string, winner: PrizeWinner): void {
+  const winnerRef = doc(db, 'mosques', mosqueId, 'prizeWinners', winner.id);
+  const payload: Record<string, unknown> = {
+    id: winner.id,
+    studentId: winner.studentId,
+    studentName: winner.studentName,
+    dateKey: winner.dateKey,
+    wonAt: winner.wonAt,
+  };
+  if (winner.prizeNote) {
+    payload.prizeNote = winner.prizeNote;
+  }
+  setDoc(winnerRef, payload).catch(() => {});
+  touchMosqueLastSync(mosqueId).catch(() => {});
+}
+
+export function deletePrizeWinnerFromFirestore(mosqueId: string, winnerId: string): void {
+  const winnerRef = doc(db, 'mosques', mosqueId, 'prizeWinners', winnerId);
+  deleteDoc(winnerRef).catch(() => {});
+  touchMosqueLastSync(mosqueId).catch(() => {});
+}
+
+export function clearPrizeWinnersInFirestore(mosqueId: string, winnerIds: string[]): void {
+  if (winnerIds.length === 0) return;
+  const CHUNK_SIZE = 400;
+  for (let i = 0; i < winnerIds.length; i += CHUNK_SIZE) {
+    const batch = writeBatch(db);
+    const slice = winnerIds.slice(i, i + CHUNK_SIZE);
+    for (const id of slice) {
+      batch.delete(doc(db, 'mosques', mosqueId, 'prizeWinners', id));
+    }
+    batch.commit().catch(() => {});
+  }
+  touchMosqueLastSync(mosqueId).catch(() => {});
+}
+
 /**
- * Replaces the currently open mosque's students, attendance, and ambassadors subcollections
+ * Replaces the currently open mosque's students, attendance, ambassadors, and optional prizeWinners
  * with an imported Android/Web JSON backup payload using chunked write batches.
  */
 export async function importBackupToMosqueFirestore(
@@ -807,11 +932,18 @@ export async function importBackupToMosqueFirestore(
   const studentsCol = collection(db, 'mosques', mosqueId, 'students');
   const attendanceCol = collection(db, 'mosques', mosqueId, 'attendance');
   const ambassadorsCol = collection(db, 'mosques', mosqueId, 'ambassadors');
+  const prizeWinnersCol = collection(db, 'mosques', mosqueId, 'prizeWinners');
 
-  const [existingStudentsSnap, existingAttendanceSnap, existingAmbassadorsSnap] = await Promise.all([
+  const [
+    existingStudentsSnap,
+    existingAttendanceSnap,
+    existingAmbassadorsSnap,
+    existingPrizeWinnersSnap,
+  ] = await Promise.all([
     getDocs(studentsCol),
     getDocs(attendanceCol),
     getDocs(ambassadorsCol),
+    getDocs(prizeWinnersCol),
   ]);
 
   type BatchOp = (batch: ReturnType<typeof writeBatch>) => void;
@@ -906,6 +1038,28 @@ export async function importBackupToMosqueFirestore(
       docPayload.studentId = amb.studentId;
     }
     ops.push((b) => b.set(ref, docPayload));
+  }
+
+  // Sync prize winners (only overwrite if present in payload; otherwise preserve existing winners)
+  if (Array.isArray(payload.prizeWinners) && payload.prizeWinners.length > 0) {
+    const incomingWinnerIds = new Set(payload.prizeWinners.map((w) => w.id));
+    for (const d of existingPrizeWinnersSnap.docs) {
+      if (!incomingWinnerIds.has(d.id)) {
+        ops.push((b) => b.delete(d.ref));
+      }
+    }
+    for (const w of payload.prizeWinners) {
+      const ref = doc(db, 'mosques', mosqueId, 'prizeWinners', w.id);
+      const docPayload: Record<string, unknown> = {
+        id: w.id,
+        studentId: w.studentId,
+        studentName: w.studentName,
+        dateKey: w.dateKey,
+        wonAt: w.wonAt,
+      };
+      if (w.prizeNote) docPayload.prizeNote = w.prizeNote;
+      ops.push((b) => b.set(ref, docPayload));
+    }
   }
 
   // Update mosque lastSyncAt

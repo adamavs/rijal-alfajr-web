@@ -4,6 +4,7 @@ import {
   AttendanceStatus,
   AttendanceStatusValue,
   BackupPayload,
+  PrizeWinner,
   Student,
   ThemeMode,
 } from '../types';
@@ -18,6 +19,7 @@ export interface AppDataState {
   students: Student[];
   attendance: AttendanceRecord[];
   ambassadors: Ambassador[];
+  prizeWinners?: PrizeWinner[];
 }
 
 export function createEmptyAppDataState(): AppDataState {
@@ -25,6 +27,7 @@ export function createEmptyAppDataState(): AppDataState {
     students: [],
     attendance: [],
     ambassadors: [],
+    prizeWinners: [],
   };
 }
 
@@ -64,6 +67,18 @@ export function buildBackupPayload(data: AppDataState): BackupPayload {
       note: amb.note ?? '',
       createdAt: amb.createdAt,
     })),
+    ...((data.prizeWinners ?? []).length > 0
+      ? {
+          prizeWinners: (data.prizeWinners ?? []).map((w) => ({
+            id: w.id,
+            studentId: w.studentId,
+            studentName: w.studentName,
+            dateKey: w.dateKey,
+            wonAt: w.wonAt,
+            ...(w.prizeNote ? { prizeNote: w.prizeNote } : {}),
+          })),
+        }
+      : {}),
   };
 }
 
@@ -280,12 +295,52 @@ export function validateAndParseBackup(raw: unknown): BackupParseResult {
     }
   }
 
+  // Optional prize winners (defaults cleanly to [] for older JSON files)
+  const winnerIdSet = new Set<string>();
+  const prizeWinners: PrizeWinner[] = [];
+  if (Array.isArray(obj.prizeWinners)) {
+    for (const item of obj.prizeWinners) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const id = typeof rec.id === 'string' ? rec.id.trim() : '';
+      const studentId =
+        typeof rec.studentId === 'number'
+          ? Math.trunc(rec.studentId)
+          : Number.parseInt(String(rec.studentId), 10);
+      const studentName = typeof rec.studentName === 'string' ? rec.studentName.trim() : '';
+      const dateKey = typeof rec.dateKey === 'string' ? rec.dateKey.trim() : '';
+      if (
+        !id ||
+        winnerIdSet.has(id) ||
+        !Number.isFinite(studentId) ||
+        studentId <= 0 ||
+        !studentName ||
+        !isValidDateKey(dateKey)
+      ) {
+        continue;
+      }
+      winnerIdSet.add(id);
+      const prizeNote = typeof rec.prizeNote === 'string' ? rec.prizeNote.trim() : '';
+      prizeWinners.push({
+        id,
+        studentId,
+        studentName,
+        dateKey,
+        wonAt:
+          typeof rec.wonAt === 'number' && Number.isFinite(rec.wonAt) ? rec.wonAt : now,
+        ...(prizeNote ? { prizeNote } : {}),
+      });
+    }
+    prizeWinners.sort((a, b) => b.wonAt - a.wonAt);
+  }
+
   return {
     ok: true,
     data: {
       students,
       attendance: Array.from(attendanceMap.values()),
       ambassadors,
+      prizeWinners,
     },
   };
 }

@@ -1,5 +1,5 @@
-import React from 'react';
-import { CalendarDays, ClipboardCheck, Star, Trophy, Users } from 'lucide-react';
+import React, { useMemo } from 'react';
+import { CalendarDays, ClipboardCheck, Gift, Star, Trophy, Users } from 'lucide-react';
 import { ActiveTab, ThemeMode } from '../types';
 
 interface NavigationBarProps {
@@ -7,15 +7,18 @@ interface NavigationBarProps {
   onChangeTab: (tab: ActiveTab) => void;
   studentCount: number;
   ambassadorCount: number;
+  enablePrizeWheel?: boolean;
   theme: ThemeMode;
 }
 
-const NAV_ITEMS: {
+interface NavItem {
   id: ActiveTab;
   label: string;
   shortLabel: string;
   icon: React.ComponentType<{ className?: string }>;
-}[] = [
+}
+
+const BASE_NAV_ITEMS: NavItem[] = [
   { id: 'today', label: 'تحضير اليوم', shortLabel: 'تحضير اليوم', icon: ClipboardCheck },
   { id: 'month', label: 'جدول الشهر', shortLabel: 'جدول الشهر', icon: CalendarDays },
   { id: 'heroes', label: 'أبطال الفجر', shortLabel: 'أبطال الفجر', icon: Trophy },
@@ -23,13 +26,36 @@ const NAV_ITEMS: {
   { id: 'students', label: 'الطلاب', shortLabel: 'الطلاب', icon: Users },
 ];
 
+const PRIZE_WHEEL_NAV_ITEM: NavItem = {
+  id: 'prize_wheel',
+  label: 'دولاب القرعة',
+  shortLabel: 'القرعة',
+  icon: Gift,
+};
+
 export const NavigationBar: React.FC<NavigationBarProps> = ({
   activeTab,
   onChangeTab,
   studentCount,
   ambassadorCount,
+  enablePrizeWheel = false,
   theme,
 }) => {
+  const navItems = useMemo<NavItem[]>(() => {
+    if (!enablePrizeWheel) return BASE_NAV_ITEMS;
+    // Place «القرعة» right next to «أبطال الفجر» and «سفير الفجر»
+    return [
+      BASE_NAV_ITEMS[0],
+      BASE_NAV_ITEMS[1],
+      BASE_NAV_ITEMS[2],
+      BASE_NAV_ITEMS[3],
+      PRIZE_WHEEL_NAV_ITEM,
+      BASE_NAV_ITEMS[4],
+    ];
+  }, [enablePrizeWheel]);
+
+  const hasSixTabs = navItems.length === 6;
+
   return (
     <>
       {/* Desktop / Wide Screen Navigation Rail on Right (>= 700px) */}
@@ -42,7 +68,7 @@ export const NavigationBar: React.FC<NavigationBarProps> = ({
         }}
       >
         <div className="sticky top-16 flex flex-col gap-2 p-3 lg:p-4">
-          {NAV_ITEMS.map((item) => {
+          {navItems.map((item) => {
             const Icon = item.icon;
             const isActive = activeTab === item.id;
             const badgeCount =
@@ -87,7 +113,7 @@ export const NavigationBar: React.FC<NavigationBarProps> = ({
         </div>
       </aside>
 
-      {/* Mobile Bottom Navigation (< 700px) — 5 compact, non-overlapping tabs */}
+      {/* Mobile Bottom Navigation (< 700px) — 5 or 6 compact, single-row non-wrapping tabs */}
       <nav
         aria-label="شريط التنقل السفلي"
         className="fixed right-0 bottom-0 left-0 z-40 border-t backdrop-blur-md min-[700px]:hidden pb-safe"
@@ -97,8 +123,12 @@ export const NavigationBar: React.FC<NavigationBarProps> = ({
           borderColor: 'var(--border-subtle)',
         }}
       >
-        <div className="grid h-16 grid-cols-5 items-center px-0.5">
-          {NAV_ITEMS.map((item) => {
+        <div
+          className={`grid h-16 items-center ${
+            hasSixTabs ? 'grid-cols-6 px-0.5' : 'grid-cols-5 px-0.5'
+          }`}
+        >
+          {navItems.map((item) => {
             const Icon = item.icon;
             const isActive = activeTab === item.id;
 
@@ -107,21 +137,31 @@ export const NavigationBar: React.FC<NavigationBarProps> = ({
                 key={item.id}
                 type="button"
                 onClick={() => onChangeTab(item.id)}
-                className="flex h-full min-w-0 flex-col items-center justify-center gap-1 px-0.5 transition-colors active:scale-95"
+                className={`flex h-full min-w-0 flex-col items-center justify-center gap-1 transition-colors active:scale-95 ${
+                  hasSixTabs ? 'px-0' : 'px-0.5'
+                }`}
                 style={{
                   color: isActive ? 'var(--primary)' : 'var(--text-muted)',
                 }}
               >
                 <span
-                  className="flex h-7 w-11 items-center justify-center rounded-xl transition-colors"
+                  className={`flex items-center justify-center rounded-xl transition-colors ${
+                    hasSixTabs ? 'h-7 w-9' : 'h-7 w-11'
+                  }`}
                   style={{
                     backgroundColor: isActive ? 'var(--primary-container)' : 'transparent',
                     color: isActive ? 'var(--on-primary-container)' : 'var(--text-muted)',
                   }}
                 >
-                  <Icon className="h-[18px] w-[18px]" />
+                  <Icon className={hasSixTabs ? 'h-[17px] w-[17px]' : 'h-[18px] w-[18px]'} />
                 </span>
-                <span className="font-display max-w-full truncate text-[10px] font-bold leading-none whitespace-nowrap">
+                <span
+                  className={`font-display max-w-full font-bold leading-none whitespace-nowrap ${
+                    hasSixTabs
+                      ? 'text-[9px] min-[390px]:text-[9.5px] tracking-[-0.015em]'
+                      : 'truncate text-[10px]'
+                  }`}
+                >
                   {item.shortLabel}
                 </span>
               </button>
