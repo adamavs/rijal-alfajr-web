@@ -38,10 +38,12 @@ export function buildBackupPayload(data: AppDataState): BackupPayload {
     exportedAt: Date.now(),
     students: data.students.map((s) => ({
       id: s.id,
+      ...(s.uuid ? { uuid: s.uuid } : {}),
       name: s.name,
       phone: s.phone,
       note: s.note,
       createdAt: s.createdAt,
+      ...(typeof s.updatedAt === 'number' ? { updatedAt: s.updatedAt } : {}),
     })),
     attendance: data.attendance
       .filter(
@@ -187,8 +189,14 @@ export function validateAndParseBackup(raw: unknown): BackupParseResult {
     if (!Number.isFinite(id) || id <= 0 || !name || studentIdSet.has(id)) continue;
 
     studentIdSet.add(id);
+    const uuid = typeof rec.uuid === 'string' && rec.uuid.trim() ? rec.uuid.trim() : undefined;
+    const updatedAt =
+      typeof rec.updatedAt === 'number' && Number.isFinite(rec.updatedAt)
+        ? rec.updatedAt
+        : undefined;
     students.push({
       id,
+      ...(uuid ? { uuid } : {}),
       name,
       phone: typeof rec.phone === 'string' ? rec.phone.trim() : '',
       note: typeof rec.note === 'string' ? rec.note.trim() : '',
@@ -196,6 +204,7 @@ export function validateAndParseBackup(raw: unknown): BackupParseResult {
         typeof rec.createdAt === 'number' && Number.isFinite(rec.createdAt)
           ? rec.createdAt
           : now,
+      ...(updatedAt !== undefined ? { updatedAt } : {}),
     });
   }
 

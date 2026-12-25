@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, signOut } from 'firebase/auth';
+import { onAuthStateChanged, onIdTokenChanged, signOut } from 'firebase/auth';
 import { ArrowRight, Building2, LogOut } from 'lucide-react';
-import { auth, deleteSupervisorAuthAccount, SUPER_ADMIN_EMAIL } from './firebase';
+import { auth, deleteSupervisorAuthAccount, firebaseConfig, SUPER_ADMIN_EMAIL } from './firebase';
 import {
   ActiveTab,
   Ambassador,
@@ -14,6 +14,7 @@ import {
   MosqueDoc,
   PrizeWinner,
   Student,
+  SyncStatusSummary,
   ThemeMode,
 } from './types';
 import {
@@ -56,25 +57,17 @@ import {
   parseExcelWorkbook,
 } from './utils/excelImport';
 import {
-  addPrizeWinnerInFirestore,
-  clearPrizeWinnersInFirestore,
-  deleteAmbassadorFromFirestore,
   deleteDeviceRecordInFirestore,
   deleteMosqueCompletely,
-  deletePrizeWinnerFromFirestore,
-  deleteStudentFromFirestore,
   forceLogoutDeviceInFirestore,
   importBackupToMosqueFirestore,
   loadCachedSession,
   loadMosqueLocalCache,
-  markAllPresentInFirestore,
   markMosqueDeviceLoggedOut,
   mergeImportToMosqueFirestore,
   registerOrUpdateMosqueDevice,
   saveCachedSession,
   saveMosqueLocalCache,
-  setAttendanceStatusInFirestore,
-  setMorningAdhkarInFirestore,
   subscribeAllMosques,
   subscribeMosqueAmbassadors,
   subscribeMosqueBySupervisorEmail,
@@ -84,9 +77,27 @@ import {
   subscribeSingleDevice,
   updateMosqueMorningAdhkar,
   updateMosquePrizeWheel,
-  upsertAmbassadorInFirestore,
-  upsertStudentInFirestore,
 } from './services/firestoreService';
+import {
+  enqueueAndSyncOp,
+  flushOutbox,
+  refreshSyncStatusFromIDB,
+  setSyncStatusScopeMosque,
+  subscribeSyncStatus,
+} from './services/syncEngine';
+import {
+  clearAuthMetaForSW,
+  generateUniqueNumericId,
+  generateUUID,
+  getCachedPendingOpsSync,
+  saveAuthMetaForSW,
+} from './utils/syncQueueDB';
+import {
+  mergeAmbassadorsSafe,
+  mergeAttendanceSafe,
+  mergePrizeWinnersSafe,
+  mergeStudentsSafe,
+} from './utils/syncMerge';
 import {
   collectDeviceInfo,
   consumeFreshLoginFlag,
@@ -165,19 +176,35 @@ export default function App() {
   const [viewingDevicesMosqueId, setViewingDevicesMosqueId] = useState<string | null>(null);
   const [isExportingAllExcel, setIsExportingAllExcel] = useState(false);
 
-  // Connectivity & Firestore pending writes telemetry
+  // Connectivity, Firestore pending writes & IndexedDB Outbox Sync Status
   const isOnline = useOnlineStatus();
   const [pendingSources, setPendingSources] = useState<Record<string, boolean>>({});
   const hasPendingWrites = useMemo(
     () => Object.values(pendingSources).some(Boolean),
     [pendingSources]
   );
+  const [syncStatus, setSyncStatus] = useState<SyncStatusSummary>({
+    pendingCount: 0,
+    failedCount: 0,
+    isSyncing: false,
+    lastError: null,
+  });
 
   const setPendingFlag = useCallback((key: string, pending: boolean) => {
     setPendingSources((prev) => {
       if (Boolean(prev[key]) === pending) return prev;
       return { ...prev, [key]: pending };
     });
+  }, []);
+
+  useEffect(() => {
+    setSyncStatusScopeMosque(activeMosque?.id);
+  }, [activeMosque?.id]);
+
+  useEffect(() => {
+    const unsub = subscribeSyncStatus(setSyncStatus);
+    void refreshSyncStatusFromIDB(activeMosqueRef.current?.id);
+    return unsub;
   }, []);
 
   // Theme & Navigation state
@@ -250,6 +277,84 @@ export default function App() {
     }, 60_000);
     return () => window.clearInterval(timer);
   }, [todayKey]);
+
+  // Mirror Firebase Auth ID & Refresh tokens into IndexedDB so Service Worker
+  // Background Sync can push queued edits even when the PWA is completely closed.
+  useEffect(() => {
+    const unsubToken = onIdTokenChanged(auth, (firebaseUser) => {
+      if (!firebaseUser) {
+        void clearAuthMetaForSW();
+        return;
+      }
+      firebaseUser
+        .getIdTokenResult()
+        .then((result) => {
+          const expiresAt = Date.parse(result.expirationTime) || Date.now() + 3600_000;
+          return saveAuthMetaForSW({
+            projectId: firebaseConfig.projectId,
+            apiKey: firebaseConfig.apiKey,
+            idToken: result.token,
+            refreshToken: firebaseUser.refreshToken,
+            tokenExpiresAt: expiresAt,
+          });
+        })
+        .catch(() => {});
+    });
+    return () => unsubToken();
+  }, []);
+
+  // Fallback Auto-Sync Triggers for Safari/iOS and all browsers when connectivity
+  // returns or the app returns to foreground (no page reload needed).
+  useEffect(() => {
+    const triggerReconnectFlush = () => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      const mosqueId = activeMosqueRef.current?.id;
+      void flushOutbox(mosqueId).then((res) => {
+        if (res.syncedCount > 0) {
+          showToast(
+            `تمت مزامنة ${res.syncedCount} تعديلات معلّقة مع السحابة بنجاح.`,
+            'success'
+          );
+        }
+      });
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        triggerReconnectFlush();
+      }
+    };
+
+    window.addEventListener('online', triggerReconnectFlush);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      window.removeEventListener('online', triggerReconnectFlush);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [showToast]);
+
+  const handleRetrySync = useCallback(() => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      showToast(
+        'الجهاز غير متصل بالإنترنت حالياً — محفوظ محلياً وسيتم الرفع تلقائياً فور عودة الاتصال.',
+        'info'
+      );
+      return;
+    }
+    const mosqueId = activeMosqueRef.current?.id;
+    void flushOutbox(mosqueId).then((res) => {
+      if (res.didAllSucceed && res.syncedCount > 0) {
+        showToast(`تمت مزامنة ${res.syncedCount} تعديلات معلّقة مع السحابة بنجاح.`, 'success');
+      } else if (res.didAllSucceed) {
+        showToast('جميع البيانات متزامنة مع السحابة.', 'success');
+      } else {
+        showToast(
+          'تعذّر رفع بعض التعديلات حالياً — تم الإبقاء عليها بأمان وستُعاد المحاولة تلقائياً.',
+          'error'
+        );
+      }
+    });
+  }, [showToast]);
 
   // =========================================================================
   // Firebase Authentication Listener (with Offline Cached Session Continuity)
@@ -361,7 +466,7 @@ export default function App() {
   }, [setPendingFlag]);
 
   // =========================================================================
-  // Active Mosque Live Data Subscription (Offline-First)
+  // Active Mosque Live Data Subscription (Push-Before-Pull + Safe Merge by ID)
   // =========================================================================
   useEffect(() => {
     const mosqueId = activeMosque?.id;
@@ -373,95 +478,157 @@ export default function App() {
       return;
     }
 
-    // Hydrate immediately from local mirror before Firestore snapshot arrives
-    setData(loadMosqueLocalCache(mosqueId));
+    let cancelled = false;
+    let unsubMain: (() => void) | null = null;
+    let unsubAmbassadors: (() => void) | null = null;
+    let unsubPrizeWinners: (() => void) | null = null;
 
-    let latestStudents: Student[] | null = null;
-    let latestAttendance: AttendanceRecord[] | null = null;
-    let latestAmbassadors: Ambassador[] | null = null;
-    let latestPrizeWinners: PrizeWinner[] | null = null;
+    // 1. Hydrate immediately from per-mosque local mirror + overlay any pending IndexedDB ops
+    const cachedInitial = loadMosqueLocalCache(mosqueId);
+    const syncPendingInitial = getCachedPendingOpsSync(mosqueId);
+    const hydratedInitial: AppDataState = {
+      students: mergeStudentsSafe(cachedInitial.students, cachedInitial.students, syncPendingInitial),
+      attendance: mergeAttendanceSafe(
+        cachedInitial.attendance,
+        cachedInitial.attendance,
+        syncPendingInitial
+      ),
+      ambassadors: mergeAmbassadorsSafe(
+        cachedInitial.ambassadors,
+        cachedInitial.ambassadors,
+        syncPendingInitial
+      ),
+      prizeWinners: mergePrizeWinnersSafe(
+        cachedInitial.prizeWinners ?? [],
+        cachedInitial.prizeWinners ?? [],
+        syncPendingInitial
+      ),
+    };
+    setData(hydratedInitial);
 
-    const unsubMain = subscribeMosqueData(
-      mosqueId,
-      (students, pending) => {
-        latestStudents = students;
-        setPendingFlag('active_students', pending);
+    const startPushThenPull = async () => {
+      // Hydrate true IndexedDB outbox (reconciles any background SW syncs)
+      const pendingOps = await refreshSyncStatusFromIDB(mosqueId);
+      if (cancelled) return;
+
+      // Overlay true IDB pending ops onto local state immediately
+      if (pendingOps.length > 0) {
         setData((prev) => {
-          const next: AppDataState = {
-            students,
-            attendance: latestAttendance ?? prev.attendance,
-            ambassadors: latestAmbassadors ?? prev.ambassadors,
-            prizeWinners: latestPrizeWinners ?? prev.prizeWinners ?? [],
+          const overlaid: AppDataState = {
+            students: mergeStudentsSafe(prev.students, prev.students, pendingOps),
+            attendance: mergeAttendanceSafe(prev.attendance, prev.attendance, pendingOps),
+            ambassadors: mergeAmbassadorsSafe(prev.ambassadors, prev.ambassadors, pendingOps),
+            prizeWinners: mergePrizeWinnersSafe(
+              prev.prizeWinners ?? [],
+              prev.prizeWinners ?? [],
+              pendingOps
+            ),
           };
-          saveMosqueLocalCache(mosqueId, next);
-          return next;
+          saveMosqueLocalCache(mosqueId, overlaid);
+          return overlaid;
         });
-      },
-      (attendance, pending) => {
-        latestAttendance = attendance;
-        setPendingFlag('active_attendance', pending);
-        setData((prev) => {
-          const next: AppDataState = {
-            students: latestStudents ?? prev.students,
-            attendance,
-            ambassadors: latestAmbassadors ?? prev.ambassadors,
-            prizeWinners: latestPrizeWinners ?? prev.prizeWinners ?? [],
-          };
-          saveMosqueLocalCache(mosqueId, next);
-          return next;
-        });
-      },
-      () => {
-        // Keep local cache intact if Firestore reports transient error
+
+        // 2. PUSH-BEFORE-PULL: Always push pending offline mutations first when online!
+        if (typeof navigator === 'undefined' || navigator.onLine) {
+          await flushOutbox(mosqueId);
+          if (cancelled) return;
+        }
       }
-    );
 
-    const unsubAmbassadors = subscribeMosqueAmbassadors(
-      mosqueId,
-      (ambassadors, pending) => {
-        latestAmbassadors = ambassadors;
-        setPendingFlag('active_ambassadors', pending);
-        setData((prev) => {
-          const next: AppDataState = {
-            students: latestStudents ?? prev.students,
-            attendance: latestAttendance ?? prev.attendance,
-            ambassadors,
-            prizeWinners: latestPrizeWinners ?? prev.prizeWinners ?? [],
-          };
-          saveMosqueLocalCache(mosqueId, next);
-          return next;
-        });
-      },
-      () => {
-        // Keep local cache intact if Firestore reports transient error
-      }
-    );
+      // 3. PULL with Safe Merge by ID: Never blindly overwrite local pending items
+      unsubMain = subscribeMosqueData(
+        mosqueId,
+        (remoteStudents, pending) => {
+          if (cancelled) return;
+          setPendingFlag('active_students', pending);
+          const currentPending = getCachedPendingOpsSync(mosqueId);
+          setData((prev) => {
+            const mergedStudents = mergeStudentsSafe(prev.students, remoteStudents, currentPending);
+            const next: AppDataState = {
+              ...prev,
+              students: mergedStudents,
+            };
+            saveMosqueLocalCache(mosqueId, next);
+            return next;
+          });
+        },
+        (remoteAttendance, pending) => {
+          if (cancelled) return;
+          setPendingFlag('active_attendance', pending);
+          const currentPending = getCachedPendingOpsSync(mosqueId);
+          setData((prev) => {
+            const mergedAttendance = mergeAttendanceSafe(
+              prev.attendance,
+              remoteAttendance,
+              currentPending
+            );
+            const next: AppDataState = {
+              ...prev,
+              attendance: mergedAttendance,
+            };
+            saveMosqueLocalCache(mosqueId, next);
+            return next;
+          });
+        },
+        () => {
+          // Keep local cache & outbox intact on transient Firestore errors
+        }
+      );
 
-    const unsubPrizeWinners = subscribeMosquePrizeWinners(
-      mosqueId,
-      (prizeWinners, pending) => {
-        latestPrizeWinners = prizeWinners;
-        setPendingFlag('active_prize_winners', pending);
-        setData((prev) => {
-          const next: AppDataState = {
-            students: latestStudents ?? prev.students,
-            attendance: latestAttendance ?? prev.attendance,
-            ambassadors: latestAmbassadors ?? prev.ambassadors,
-            prizeWinners,
-          };
-          saveMosqueLocalCache(mosqueId, next);
-          return next;
-        });
-      },
-      () => {
-        // Keep local cache intact if Firestore reports transient error
-      }
-    );
+      unsubAmbassadors = subscribeMosqueAmbassadors(
+        mosqueId,
+        (remoteAmbassadors, pending) => {
+          if (cancelled) return;
+          setPendingFlag('active_ambassadors', pending);
+          const currentPending = getCachedPendingOpsSync(mosqueId);
+          setData((prev) => {
+            const mergedAmbassadors = mergeAmbassadorsSafe(
+              prev.ambassadors,
+              remoteAmbassadors,
+              currentPending
+            );
+            const next: AppDataState = {
+              ...prev,
+              ambassadors: mergedAmbassadors,
+            };
+            saveMosqueLocalCache(mosqueId, next);
+            return next;
+          });
+        },
+        () => {}
+      );
+
+      unsubPrizeWinners = subscribeMosquePrizeWinners(
+        mosqueId,
+        (remotePrizeWinners, pending) => {
+          if (cancelled) return;
+          setPendingFlag('active_prize_winners', pending);
+          const currentPending = getCachedPendingOpsSync(mosqueId);
+          setData((prev) => {
+            const mergedWinners = mergePrizeWinnersSafe(
+              prev.prizeWinners ?? [],
+              remotePrizeWinners,
+              currentPending
+            );
+            const next: AppDataState = {
+              ...prev,
+              prizeWinners: mergedWinners,
+            };
+            saveMosqueLocalCache(mosqueId, next);
+            return next;
+          });
+        },
+        () => {}
+      );
+    };
+
+    void startPushThenPull();
 
     return () => {
-      unsubMain();
-      unsubAmbassadors();
-      unsubPrizeWinners();
+      cancelled = true;
+      if (unsubMain) unsubMain();
+      if (unsubAmbassadors) unsubAmbassadors();
+      if (unsubPrizeWinners) unsubPrizeWinners();
     };
   }, [activeMosque?.id, setPendingFlag]);
 
@@ -585,18 +752,26 @@ export default function App() {
         mosque.id,
         (students, pending) => {
           setPendingFlag(`m_stu_${mosque.id}`, pending);
+          const pendingOps = getCachedPendingOpsSync(mosque.id);
           setMosqueDataMap((prev) => {
             const current = prev[mosque.id] ?? createEmptyAppDataState();
-            const updated = { ...current, students };
+            const mergedStudents = mergeStudentsSafe(current.students, students, pendingOps);
+            const updated = { ...current, students: mergedStudents };
             saveMosqueLocalCache(mosque.id, updated);
             return { ...prev, [mosque.id]: updated };
           });
         },
         (attendance, pending) => {
           setPendingFlag(`m_att_${mosque.id}`, pending);
+          const pendingOps = getCachedPendingOpsSync(mosque.id);
           setMosqueDataMap((prev) => {
             const current = prev[mosque.id] ?? createEmptyAppDataState();
-            const updated = { ...current, attendance };
+            const mergedAttendance = mergeAttendanceSafe(
+              current.attendance,
+              attendance,
+              pendingOps
+            );
+            const updated = { ...current, attendance: mergedAttendance };
             saveMosqueLocalCache(mosque.id, updated);
             return { ...prev, [mosque.id]: updated };
           });
@@ -727,6 +902,7 @@ export default function App() {
       saveForcedLogoutMessage(null);
       setForcedLogoutNotice(null);
       saveCachedSession(null);
+      void clearAuthMetaForSW();
       await signOut(auth);
       setSession(null);
       setActiveMosque(null);
@@ -874,17 +1050,28 @@ export default function App() {
       const mosqueId = activeMosqueRef.current?.id;
       if (!mosqueId) return;
 
+      const enrichedWinner: PrizeWinner = {
+        ...winner,
+        updatedAt: Date.now(),
+        pendingSync: true,
+      };
+
       setData((prev) => {
         const next: AppDataState = {
           ...prev,
-          prizeWinners: [winner, ...(prev.prizeWinners ?? [])],
+          prizeWinners: [enrichedWinner, ...(prev.prizeWinners ?? [])],
         };
         saveMosqueLocalCache(mosqueId, next);
         return next;
       });
 
-      addPrizeWinnerInFirestore(mosqueId, winner);
-      showToast(`تم اعتماد الفائز «${winner.studentName}» وحفظه في السجل.`, 'success');
+      enqueueAndSyncOp({
+        mosqueId,
+        type: 'add_prize_winner',
+        entityKey: `winner:${enrichedWinner.id}`,
+        payload: { winner: enrichedWinner },
+      });
+      showToast(`تم اعتماد الفائز «${enrichedWinner.studentName}» وحفظه في السجل.`, 'success');
     },
     [showToast]
   );
@@ -903,7 +1090,12 @@ export default function App() {
         return next;
       });
 
-      deletePrizeWinnerFromFirestore(mosqueId, winnerId);
+      enqueueAndSyncOp({
+        mosqueId,
+        type: 'delete_prize_winner',
+        entityKey: `winner:${winnerId}`,
+        payload: { winnerId },
+      });
       showToast('تم حذف السجل من قائمة الفائزين.', 'info');
     },
     [showToast]
@@ -923,17 +1115,23 @@ export default function App() {
       return next;
     });
 
-    clearPrizeWinnersInFirestore(mosqueId, currentIds);
+    enqueueAndSyncOp({
+      mosqueId,
+      type: 'clear_prize_winners',
+      entityKey: 'winner_clear',
+      payload: { winnerIds: currentIds },
+    });
     showToast('تمت إعادة ضبط قائمة الفائزين بنجاح.', 'info');
   }, [data.prizeWinners, showToast]);
 
   // =========================================================================
-  // Attendance & Morning Adhkar Actions (Optimistic Local + Offline-First Firestore)
+  // Attendance & Morning Adhkar Actions (Optimistic Local + Durable IndexedDB Outbox)
   // =========================================================================
   const handleSetStatus = useCallback(
     (studentId: number, dateKey: string, status: AttendanceStatusValue) => {
       const mosqueId = activeMosqueRef.current?.id;
       if (!mosqueId) return;
+      const now = Date.now();
 
       setData((prev) => {
         const existing = prev.attendance.find(
@@ -955,6 +1153,8 @@ export default function App() {
                     dateKey,
                     status,
                     ...(keepAdhkar ? { morningAdhkar: true } : {}),
+                    updatedAt: now,
+                    pendingSync: true,
                   },
                 ],
               };
@@ -962,7 +1162,12 @@ export default function App() {
         return next;
       });
 
-      setAttendanceStatusInFirestore(mosqueId, studentId, dateKey, status);
+      enqueueAndSyncOp({
+        mosqueId,
+        type: 'set_attendance',
+        entityKey: `att:${studentId}:${dateKey}`,
+        payload: { studentId, dateKey, status },
+      });
     },
     []
   );
@@ -971,6 +1176,7 @@ export default function App() {
     (studentId: number, dateKey: string, enabled: boolean) => {
       const mosqueId = activeMosqueRef.current?.id;
       if (!mosqueId) return;
+      const now = Date.now();
 
       setData((prev) => {
         const existing = prev.attendance.find(
@@ -993,6 +1199,8 @@ export default function App() {
                     dateKey,
                     status: existingStatus,
                     ...(enabled ? { morningAdhkar: true } : {}),
+                    updatedAt: now,
+                    pendingSync: true,
                   },
                 ],
               };
@@ -1000,7 +1208,12 @@ export default function App() {
         return next;
       });
 
-      setMorningAdhkarInFirestore(mosqueId, studentId, dateKey, enabled);
+      enqueueAndSyncOp({
+        mosqueId,
+        type: 'set_morning_adhkar',
+        entityKey: `adhkar:${studentId}:${dateKey}`,
+        payload: { studentId, dateKey, enabled },
+      });
     },
     []
   );
@@ -1008,6 +1221,8 @@ export default function App() {
   const handleMarkAllPresent = useCallback(() => {
     const mosqueId = activeMosqueRef.current?.id;
     if (!mosqueId || data.students.length === 0) return;
+    const now = Date.now();
+    const studentIds = data.students.map((s) => s.id);
 
     setData((prev) => {
       const todayAdhkarSet = new Set(
@@ -1021,6 +1236,8 @@ export default function App() {
         dateKey: todayKey,
         status: AttendanceStatus.PRESENT,
         ...(todayAdhkarSet.has(s.id) ? { morningAdhkar: true } : {}),
+        updatedAt: now,
+        pendingSync: true,
       }));
       const next: AppDataState = {
         ...prev,
@@ -1030,12 +1247,17 @@ export default function App() {
       return next;
     });
 
-    markAllPresentInFirestore(mosqueId, data.students, todayKey);
+    enqueueAndSyncOp({
+      mosqueId,
+      type: 'mark_all_present',
+      entityKey: `mark_all:${todayKey}`,
+      payload: { dateKey: todayKey, studentIds },
+    });
     showToast(`تم تسجيل حضور جميع الطلاب (${data.students.length}) لليوم.`, 'success');
   }, [data.students, todayKey, showToast]);
 
   // =========================================================================
-  // Student CRUD Actions
+  // Student CRUD Actions (Collision-Free Unique ID + Permanent UUID + Outbox)
   // =========================================================================
   const handleOpenAddStudent = useCallback(() => {
     setEditingStudent(null);
@@ -1051,13 +1273,17 @@ export default function App() {
     (payload: { name: string; phone: string; note: string }) => {
       const mosqueId = activeMosqueRef.current?.id;
       if (!mosqueId) return;
+      const now = Date.now();
 
       if (editingStudent) {
         const updatedStudent: Student = {
           ...editingStudent,
+          uuid: editingStudent.uuid ?? generateUUID(),
           name: payload.name,
           phone: payload.phone,
           note: payload.note,
+          updatedAt: now,
+          pendingSync: true,
         };
         setData((prev) => {
           const next: AppDataState = {
@@ -1069,16 +1295,23 @@ export default function App() {
           saveMosqueLocalCache(mosqueId, next);
           return next;
         });
-        upsertStudentInFirestore(mosqueId, updatedStudent);
+        enqueueAndSyncOp({
+          mosqueId,
+          type: 'upsert_student',
+          entityKey: `student:${updatedStudent.id}`,
+          payload: { student: updatedStudent },
+        });
         showToast(`تم تحديث بيانات الطالب «${payload.name}».`, 'success');
       } else {
-        const maxId = data.students.reduce((m, s) => (s.id > m ? s.id : m), 0);
         const newStudent: Student = {
-          id: maxId + 1,
+          id: generateUniqueNumericId(data.students.map((s) => s.id)),
+          uuid: generateUUID(),
           name: payload.name,
           phone: payload.phone,
           note: payload.note,
-          createdAt: Date.now(),
+          createdAt: now,
+          updatedAt: now,
+          pendingSync: true,
         };
         setData((prev) => {
           const next: AppDataState = {
@@ -1088,13 +1321,23 @@ export default function App() {
           saveMosqueLocalCache(mosqueId, next);
           return next;
         });
-        upsertStudentInFirestore(mosqueId, newStudent);
-        showToast(`تمت إضافة الطالب «${payload.name}».`, 'success');
+        enqueueAndSyncOp({
+          mosqueId,
+          type: 'upsert_student',
+          entityKey: `student:${newStudent.id}`,
+          payload: { student: newStudent },
+        });
+        showToast(
+          isOnline
+            ? `تمت إضافة الطالب «${payload.name}».`
+            : `تم حفظ الطالب «${payload.name}» محلياً وسيُرفع تلقائياً عند عودة الإنترنت.`,
+          'success'
+        );
       }
       setIsStudentModalOpen(false);
       setEditingStudent(null);
     },
-    [editingStudent, data.students, showToast]
+    [editingStudent, data.students, isOnline, showToast]
   );
 
   const handleConfirmDeleteStudent = useCallback(() => {
@@ -1117,13 +1360,18 @@ export default function App() {
       return next;
     });
 
-    deleteStudentFromFirestore(mosqueId, removedId, affectedDates);
+    enqueueAndSyncOp({
+      mosqueId,
+      type: 'delete_student',
+      entityKey: `student:${removedId}`,
+      payload: { studentId: removedId, affectedDateKeys: affectedDates },
+    });
     setDeletingStudent(null);
     showToast(`تم حذف الطالب «${removedName}» وجميع سجلات حضوره.`, 'info');
   }, [deletingStudent, data.attendance, showToast]);
 
   // =========================================================================
-  // Ambassadors (سفير الفجر) CRUD & Direct Total Count Actions
+  // Ambassadors (سفير الفجر) CRUD & Direct Total Count Actions (Outbox-Backed)
   // =========================================================================
   const handleOpenAddAmbassador = useCallback(() => {
     setEditingAmbassador(null);
@@ -1140,14 +1388,18 @@ export default function App() {
       const mosqueId = activeMosqueRef.current?.id;
       if (!mosqueId) return;
       const safeCount = Math.max(0, Math.min(99999, Math.trunc(payload.count)));
+      const now = Date.now();
 
       if (editingAmbassador) {
         const updatedAmb: Ambassador = {
           ...editingAmbassador,
+          uuid: editingAmbassador.uuid ?? generateUUID(),
           name: payload.name,
           ...(payload.studentId !== undefined ? { studentId: payload.studentId } : {}),
           count: safeCount,
           note: payload.note,
+          updatedAt: now,
+          pendingSync: true,
         };
         setData((prev) => {
           const next: AppDataState = {
@@ -1159,17 +1411,24 @@ export default function App() {
           saveMosqueLocalCache(mosqueId, next);
           return next;
         });
-        upsertAmbassadorInFirestore(mosqueId, updatedAmb);
+        enqueueAndSyncOp({
+          mosqueId,
+          type: 'upsert_ambassador',
+          entityKey: `amb:${updatedAmb.id}`,
+          payload: { ambassador: updatedAmb },
+        });
         showToast(`تم تحديث بيانات السفير «${payload.name}».`, 'success');
       } else {
-        const maxId = data.ambassadors.reduce((m, a) => (a.id > m ? a.id : m), 0);
         const newAmb: Ambassador = {
-          id: maxId + 1,
+          id: generateUniqueNumericId(data.ambassadors.map((a) => a.id)),
+          uuid: generateUUID(),
           name: payload.name,
           ...(payload.studentId !== undefined ? { studentId: payload.studentId } : {}),
           count: safeCount,
           note: payload.note,
-          createdAt: Date.now(),
+          createdAt: now,
+          updatedAt: now,
+          pendingSync: true,
         };
         setData((prev) => {
           const next: AppDataState = {
@@ -1179,7 +1438,12 @@ export default function App() {
           saveMosqueLocalCache(mosqueId, next);
           return next;
         });
-        upsertAmbassadorInFirestore(mosqueId, newAmb);
+        enqueueAndSyncOp({
+          mosqueId,
+          type: 'upsert_ambassador',
+          entityKey: `amb:${newAmb.id}`,
+          payload: { ambassador: newAmb },
+        });
         showToast(`تمت إضافة «${payload.name}» إلى سفراء الفجر.`, 'success');
       }
 
@@ -1205,7 +1469,12 @@ export default function App() {
       return next;
     });
 
-    deleteAmbassadorFromFirestore(mosqueId, removedId);
+    enqueueAndSyncOp({
+      mosqueId,
+      type: 'delete_ambassador',
+      entityKey: `amb:${removedId}`,
+      payload: { ambassadorId: removedId },
+    });
     setDeletingAmbassador(null);
     showToast(`تم حذف السفير «${removedName}» بنجاح.`, 'info');
   }, [deletingAmbassador, showToast]);
@@ -1218,20 +1487,30 @@ export default function App() {
       const existing = data.ambassadors.find((a) => a.id === ambassadorId);
       if (!existing) return;
 
-      const updatedTarget: Ambassador = { ...existing, count: safeCount };
+      const updatedTarget: Ambassador = {
+        ...existing,
+        count: safeCount,
+        updatedAt: Date.now(),
+        pendingSync: true,
+      };
 
       setData((prev) => {
         const next: AppDataState = {
           ...prev,
           ambassadors: prev.ambassadors.map((amb) =>
-            amb.id === ambassadorId ? { ...amb, count: safeCount } : amb
+            amb.id === ambassadorId ? updatedTarget : amb
           ),
         };
         saveMosqueLocalCache(mosqueId, next);
         return next;
       });
 
-      upsertAmbassadorInFirestore(mosqueId, updatedTarget);
+      enqueueAndSyncOp({
+        mosqueId,
+        type: 'upsert_ambassador',
+        entityKey: `amb:${updatedTarget.id}`,
+        payload: { ambassador: updatedTarget },
+      });
     },
     [data.ambassadors]
   );
@@ -1606,6 +1885,10 @@ export default function App() {
           todayPercent={0}
           isOnline={isOnline}
           hasPendingWrites={hasPendingWrites}
+          pendingSyncCount={syncStatus.pendingCount}
+          failedSyncCount={syncStatus.failedCount}
+          isSyncing={syncStatus.isSyncing}
+          onRetrySync={handleRetrySync}
           theme={theme}
           onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
           onSignOut={handleSignOut}
@@ -1693,6 +1976,10 @@ export default function App() {
         todayPercent={todayStats.percent}
         isOnline={isOnline}
         hasPendingWrites={hasPendingWrites}
+        pendingSyncCount={syncStatus.pendingCount}
+        failedSyncCount={syncStatus.failedCount}
+        isSyncing={syncStatus.isSyncing}
+        onRetrySync={handleRetrySync}
         theme={theme}
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
         onOpenSettings={() => setIsSettingsOpen(true)}

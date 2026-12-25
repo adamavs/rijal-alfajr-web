@@ -1,5 +1,5 @@
 import React from 'react';
-import { LogOut, Moon, SlidersHorizontal, Sun } from 'lucide-react';
+import { LogOut, Moon, RefreshCw, SlidersHorizontal, Sun } from 'lucide-react';
 import { ThemeMode } from '../types';
 import { FajrCrescentIcon } from './FajrCrescentIcon';
 
@@ -12,6 +12,10 @@ interface TopBarProps {
   todayPercent: number;
   isOnline: boolean;
   hasPendingWrites: boolean;
+  pendingSyncCount?: number;
+  failedSyncCount?: number;
+  isSyncing?: boolean;
+  onRetrySync?: () => void;
   theme: ThemeMode;
   onToggleTheme: () => void;
   onOpenSettings?: () => void;
@@ -27,12 +31,62 @@ export const TopBar: React.FC<TopBarProps> = ({
   todayPercent,
   isOnline,
   hasPendingWrites,
+  pendingSyncCount = 0,
+  failedSyncCount = 0,
+  isSyncing = false,
+  onRetrySync,
   theme,
   onToggleTheme,
   onOpenSettings,
   onSignOut,
 }) => {
-  const isSyncedOnline = isOnline && !hasPendingWrites;
+  const totalPending = Math.max(pendingSyncCount, hasPendingWrites ? 1 : 0);
+  const isSyncedOnline = isOnline && totalPending === 0 && failedSyncCount === 0 && !isSyncing;
+  const hasSyncFailure = failedSyncCount > 0 && !isSyncing;
+
+  const badgeTone = isSyncedOnline
+    ? {
+        backgroundColor: 'var(--present-bg)',
+        borderColor: 'var(--present)',
+        color: 'var(--present)',
+        dotColor: 'var(--present)',
+      }
+    : hasSyncFailure && isOnline
+    ? {
+        backgroundColor: 'var(--absent-bg)',
+        borderColor: 'var(--absent)',
+        color: 'var(--absent)',
+        dotColor: 'var(--absent)',
+      }
+    : {
+        backgroundColor: 'var(--excused-bg)',
+        borderColor: 'var(--excused)',
+        color: 'var(--excused)',
+        dotColor: 'var(--excused)',
+      };
+
+  const badgeLabel = (() => {
+    if (isSyncing) {
+      return pendingSyncCount > 0 ? `جاري المزامنة (${pendingSyncCount})...` : 'جاري المزامنة...';
+    }
+    if (!isOnline) {
+      return pendingSyncCount > 0
+        ? `بدون إنترنت · بانتظار المزامنة (${pendingSyncCount})`
+        : 'بدون إنترنت - محفوظ محلياً';
+    }
+    if (hasSyncFailure) {
+      return `فشلت المزامنة (${failedSyncCount}) — اضغط لإعادة المحاولة`;
+    }
+    if (pendingSyncCount > 0) {
+      return `بانتظار المزامنة (${pendingSyncCount})`;
+    }
+    if (hasPendingWrites) {
+      return 'جاري تثبيت المزامنة...';
+    }
+    return 'متصل - تمت المزامنة';
+  })();
+
+  const isClickableBadge = Boolean(onRetrySync && (pendingSyncCount > 0 || hasSyncFailure));
 
   return (
     <header
@@ -110,35 +164,48 @@ export const TopBar: React.FC<TopBarProps> = ({
 
         {/* Sync Status Badge + Live Summary + Actions */}
         <div className="flex shrink-0 items-center gap-1.5 sm:gap-2.5">
-          {/* Sync Status Badge */}
-          <div
-            role="status"
-            aria-live="polite"
-            className="flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-bold sm:text-xs whitespace-nowrap"
-            style={
-              isSyncedOnline
-                ? {
-                    backgroundColor: 'var(--present-bg)',
-                    borderColor: 'var(--present)',
-                    color: 'var(--present)',
-                  }
-                : {
-                    backgroundColor: 'var(--excused-bg)',
-                    borderColor: 'var(--excused)',
-                    color: 'var(--excused)',
-                  }
-            }
-          >
-            <span
-              className="h-2 w-2 shrink-0 rounded-full"
+          {/* Sync Status Badge (clickable to retry when pending or failed) */}
+          {isClickableBadge ? (
+            <button
+              type="button"
+              onClick={onRetrySync}
+              role="status"
+              aria-live="polite"
+              title="اضغط لإعادة محاولة المزامنة الآن"
+              className="flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-bold transition-transform active:scale-95 sm:text-xs whitespace-nowrap"
               style={{
-                backgroundColor: isSyncedOnline ? 'var(--present)' : 'var(--excused)',
+                backgroundColor: badgeTone.backgroundColor,
+                borderColor: badgeTone.borderColor,
+                color: badgeTone.color,
               }}
-            />
-            <span className="font-display">
-              {isSyncedOnline ? 'متصل - تمت المزامنة' : 'بدون إنترنت - محفوظ محلياً'}
-            </span>
-          </div>
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 shrink-0 ${isSyncing ? 'animate-spin' : ''}`}
+              />
+              <span className="font-display">{badgeLabel}</span>
+            </button>
+          ) : (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-bold sm:text-xs whitespace-nowrap"
+              style={{
+                backgroundColor: badgeTone.backgroundColor,
+                borderColor: badgeTone.borderColor,
+                color: badgeTone.color,
+              }}
+            >
+              {isSyncing ? (
+                <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin" />
+              ) : (
+                <span
+                  className="h-2 w-2 shrink-0 rounded-full"
+                  style={{ backgroundColor: badgeTone.dotColor }}
+                />
+              )}
+              <span className="font-display">{badgeLabel}</span>
+            </div>
+          )}
 
           {/* Live Today Summary (only when inside a mosque) */}
           {!isSuperAdminDashboard && (

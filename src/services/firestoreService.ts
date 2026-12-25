@@ -32,6 +32,7 @@ import {
 import { isValidDateKey } from '../utils/dates';
 import { CollectedDeviceInfo, getLocalFirstLoginAt } from '../utils/deviceInfo';
 import { AppDataState, createEmptyAppDataState } from '../utils/storage';
+import { clearMosqueOutbox } from '../utils/syncQueueDB';
 
 const SESSION_STORAGE_KEY = 'rijal_al_fajr_session_v1';
 const MOSQUE_CACHE_PREFIX = 'rijal_al_fajr_mosque_cache_';
@@ -152,15 +153,21 @@ export function parseStudentsSnapshot(snap: QuerySnapshot<DocumentData>): Studen
         : Number.parseInt(d.id, 10);
     const name = typeof raw.name === 'string' ? raw.name.trim() : '';
     if (!Number.isFinite(numericId) || numericId <= 0 || !name) continue;
+    const uuid = typeof raw.uuid === 'string' && raw.uuid.trim() ? raw.uuid.trim() : undefined;
+    const createdAt = toEpochMillis(raw.createdAt, Date.now());
+    const updatedAt = toEpochMillis(raw.updatedAt, createdAt);
     list.push({
       id: numericId,
+      ...(uuid ? { uuid } : {}),
       name,
       phone: typeof raw.phone === 'string' ? raw.phone.trim() : '',
       note: typeof raw.note === 'string' ? raw.note.trim() : '',
-      createdAt: toEpochMillis(raw.createdAt, Date.now()),
+      createdAt,
+      updatedAt,
+      pendingSync: false,
     });
   }
-  list.sort((a, b) => a.id - b.id);
+  list.sort((a, b) => a.createdAt - b.createdAt || a.id - b.id);
   return list;
 }
 
@@ -249,13 +256,19 @@ export function parseAmbassadorsSnapshot(snap: QuerySnapshot<DocumentData>): Amb
         ? Math.trunc(raw.count)
         : Number.parseInt(String(raw.count ?? 0), 10);
     const count = Number.isFinite(rawCount) && rawCount > 0 ? rawCount : 0;
+    const uuid = typeof raw.uuid === 'string' && raw.uuid.trim() ? raw.uuid.trim() : undefined;
+    const createdAt = toEpochMillis(raw.createdAt, Date.now());
+    const updatedAt = toEpochMillis(raw.updatedAt, createdAt);
     list.push({
       id: numericId,
+      ...(uuid ? { uuid } : {}),
       name,
       ...(studentId !== undefined ? { studentId } : {}),
       count,
       note: typeof raw.note === 'string' ? raw.note.trim() : '',
-      createdAt: toEpochMillis(raw.createdAt, Date.now()),
+      createdAt,
+      updatedAt,
+      pendingSync: false,
     });
   }
   list.sort((a, b) => a.id - b.id);
@@ -381,13 +394,16 @@ export function parsePrizeWinnersSnapshot(snap: QuerySnapshot<DocumentData>): Pr
       continue;
     }
     const prizeNote = typeof raw.prizeNote === 'string' ? raw.prizeNote.trim() : '';
+    const wonAt = toEpochMillis(raw.wonAt, Date.now());
     list.push({
       id,
       studentId,
       studentName,
       dateKey,
-      wonAt: toEpochMillis(raw.wonAt, Date.now()),
+      wonAt,
       ...(prizeNote ? { prizeNote } : {}),
+      updatedAt: toEpochMillis(raw.updatedAt, wonAt),
+      pendingSync: false,
     });
   }
   list.sort((a, b) => b.wonAt - a.wonAt);
@@ -588,6 +604,7 @@ export async function deleteMosqueCompletely(mosqueId: string): Promise<void> {
   } catch {
     // ignore storage errors
   }
+  await clearMosqueOutbox(mosqueId);
 }
 
 // ============================================================================
@@ -732,55 +749,75 @@ export async function deleteDeviceRecordInFirestore(
   }
 }
 
-export function upsertStudentInFirestore(mosqueId: string, student: Student): void {
+function isFirestoreNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: unknown }).code;
+  return code === 'not-found' || code === 'firestore/not-found';
+}
+
+export async function touchMosqueLastSyncInFirestore(mosqueId: string): Promise<void> {
+  await touchMosqueLastSync(mosqueId);
+}
+
+export async function upsertStudentInFirestore(mosqueId: string, student: Student): Promise<void> {
   const studentRef = doc(db, 'mosques', mosqueId, 'students', String(student.id));
-  setDoc(studentRef, {
+  const payload: Record<string, unknown> = {
     id: student.id,
     name: student.name,
     phone: student.phone,
     note: student.note,
     createdAt: student.createdAt,
-  }).catch(() => {});
-  touchMosqueLastSync(mosqueId).catch(() => {});
+    updatedAt: student.updatedAt ?? Date.now(),
+  };
+  if (student.uuid) {
+    payload.uuid = student.uuid;
+  }
+  await setDoc(studentRef, payload, { merge: true });
 }
 
-export function deleteStudentFromFirestore(
+export async function deleteStudentFromFirestore(
   mosqueId: string,
   studentId: number,
   affectedDateKeys: string[]
-): void {
+): Promise<void> {
   const studentRef = doc(db, 'mosques', mosqueId, 'students', String(studentId));
-  deleteDoc(studentRef).catch(() => {});
+  await deleteDoc(studentRef);
 
   const now = Date.now();
   for (const dateKey of affectedDateKeys) {
     const attRef = doc(db, 'mosques', mosqueId, 'attendance', dateKey);
-    updateDoc(attRef, {
-      [`records.${studentId}`]: deleteField(),
-      [`adhkar.${studentId}`]: deleteField(),
-      updatedAt: now,
-    }).catch(() => {});
+    try {
+      await updateDoc(attRef, {
+        [`records.${studentId}`]: deleteField(),
+        [`adhkar.${studentId}`]: deleteField(),
+        updatedAt: now,
+      });
+    } catch (err) {
+      if (!isFirestoreNotFoundError(err)) throw err;
+    }
   }
-
-  touchMosqueLastSync(mosqueId).catch(() => {});
 }
 
-export function setAttendanceStatusInFirestore(
+export async function setAttendanceStatusInFirestore(
   mosqueId: string,
   studentId: number,
   dateKey: string,
   status: AttendanceStatusValue
-): void {
+): Promise<void> {
   const attRef = doc(db, 'mosques', mosqueId, 'attendance', dateKey);
   const now = Date.now();
 
   if (status === AttendanceStatus.EMPTY) {
-    updateDoc(attRef, {
-      [`records.${studentId}`]: deleteField(),
-      updatedAt: now,
-    }).catch(() => {});
+    try {
+      await updateDoc(attRef, {
+        [`records.${studentId}`]: deleteField(),
+        updatedAt: now,
+      });
+    } catch (err) {
+      if (!isFirestoreNotFoundError(err)) throw err;
+    }
   } else {
-    setDoc(
+    await setDoc(
       attRef,
       {
         dateKey,
@@ -790,28 +827,30 @@ export function setAttendanceStatusInFirestore(
         updatedAt: now,
       },
       { merge: true }
-    ).catch(() => {});
+    );
   }
-
-  touchMosqueLastSync(mosqueId).catch(() => {});
 }
 
-export function setMorningAdhkarInFirestore(
+export async function setMorningAdhkarInFirestore(
   mosqueId: string,
   studentId: number,
   dateKey: string,
   enabled: boolean
-): void {
+): Promise<void> {
   const attRef = doc(db, 'mosques', mosqueId, 'attendance', dateKey);
   const now = Date.now();
 
   if (!enabled) {
-    updateDoc(attRef, {
-      [`adhkar.${studentId}`]: deleteField(),
-      updatedAt: now,
-    }).catch(() => {});
+    try {
+      await updateDoc(attRef, {
+        [`adhkar.${studentId}`]: deleteField(),
+        updatedAt: now,
+      });
+    } catch (err) {
+      if (!isFirestoreNotFoundError(err)) throw err;
+    }
   } else {
-    setDoc(
+    await setDoc(
       attRef,
       {
         dateKey,
@@ -821,27 +860,25 @@ export function setMorningAdhkarInFirestore(
         updatedAt: now,
       },
       { merge: true }
-    ).catch(() => {});
+    );
   }
-
-  touchMosqueLastSync(mosqueId).catch(() => {});
 }
 
-export function markAllPresentInFirestore(
+export async function markAllPresentInFirestore(
   mosqueId: string,
-  students: Student[],
+  studentIds: number[],
   dateKey: string
-): void {
-  if (students.length === 0) return;
+): Promise<void> {
+  if (studentIds.length === 0) return;
   const attRef = doc(db, 'mosques', mosqueId, 'attendance', dateKey);
   const now = Date.now();
 
   const records: Record<string, RecordedStatusValue> = {};
-  for (const s of students) {
-    records[String(s.id)] = AttendanceStatus.PRESENT;
+  for (const sid of studentIds) {
+    records[String(sid)] = AttendanceStatus.PRESENT;
   }
 
-  setDoc(
+  await setDoc(
     attRef,
     {
       dateKey,
@@ -849,16 +886,17 @@ export function markAllPresentInFirestore(
       updatedAt: now,
     },
     { merge: true }
-  ).catch(() => {});
-
-  touchMosqueLastSync(mosqueId).catch(() => {});
+  );
 }
 
 // ============================================================================
-// Ambassadors (سفير الفجر) Firestore Mutations (Offline-First)
+// Ambassadors (سفير الفجر) Firestore Mutations (Awaited Server Confirmation)
 // ============================================================================
 
-export function upsertAmbassadorInFirestore(mosqueId: string, ambassador: Ambassador): void {
+export async function upsertAmbassadorInFirestore(
+  mosqueId: string,
+  ambassador: Ambassador
+): Promise<void> {
   const ambRef = doc(db, 'mosques', mosqueId, 'ambassadors', String(ambassador.id));
   const payload: Record<string, unknown> = {
     id: ambassador.id,
@@ -866,25 +904,33 @@ export function upsertAmbassadorInFirestore(mosqueId: string, ambassador: Ambass
     count: Math.max(0, Math.trunc(ambassador.count)),
     note: ambassador.note ?? '',
     createdAt: ambassador.createdAt,
+    updatedAt: ambassador.updatedAt ?? Date.now(),
   };
+  if (ambassador.uuid) {
+    payload.uuid = ambassador.uuid;
+  }
   if (typeof ambassador.studentId === 'number' && Number.isFinite(ambassador.studentId)) {
     payload.studentId = ambassador.studentId;
   }
-  setDoc(ambRef, payload).catch(() => {});
-  touchMosqueLastSync(mosqueId).catch(() => {});
+  await setDoc(ambRef, payload, { merge: true });
 }
 
-export function deleteAmbassadorFromFirestore(mosqueId: string, ambassadorId: number): void {
+export async function deleteAmbassadorFromFirestore(
+  mosqueId: string,
+  ambassadorId: number
+): Promise<void> {
   const ambRef = doc(db, 'mosques', mosqueId, 'ambassadors', String(ambassadorId));
-  deleteDoc(ambRef).catch(() => {});
-  touchMosqueLastSync(mosqueId).catch(() => {});
+  await deleteDoc(ambRef);
 }
 
 // ============================================================================
-// Prize Wheel Winners (دولاب القرعة) Firestore Mutations (Offline-First)
+// Prize Wheel Winners (دولاب القرعة) Firestore Mutations (Awaited Confirmation)
 // ============================================================================
 
-export function addPrizeWinnerInFirestore(mosqueId: string, winner: PrizeWinner): void {
+export async function addPrizeWinnerInFirestore(
+  mosqueId: string,
+  winner: PrizeWinner
+): Promise<void> {
   const winnerRef = doc(db, 'mosques', mosqueId, 'prizeWinners', winner.id);
   const payload: Record<string, unknown> = {
     id: winner.id,
@@ -892,21 +938,26 @@ export function addPrizeWinnerInFirestore(mosqueId: string, winner: PrizeWinner)
     studentName: winner.studentName,
     dateKey: winner.dateKey,
     wonAt: winner.wonAt,
+    updatedAt: winner.updatedAt ?? Date.now(),
   };
   if (winner.prizeNote) {
     payload.prizeNote = winner.prizeNote;
   }
-  setDoc(winnerRef, payload).catch(() => {});
-  touchMosqueLastSync(mosqueId).catch(() => {});
+  await setDoc(winnerRef, payload, { merge: true });
 }
 
-export function deletePrizeWinnerFromFirestore(mosqueId: string, winnerId: string): void {
+export async function deletePrizeWinnerFromFirestore(
+  mosqueId: string,
+  winnerId: string
+): Promise<void> {
   const winnerRef = doc(db, 'mosques', mosqueId, 'prizeWinners', winnerId);
-  deleteDoc(winnerRef).catch(() => {});
-  touchMosqueLastSync(mosqueId).catch(() => {});
+  await deleteDoc(winnerRef);
 }
 
-export function clearPrizeWinnersInFirestore(mosqueId: string, winnerIds: string[]): void {
+export async function clearPrizeWinnersInFirestore(
+  mosqueId: string,
+  winnerIds: string[]
+): Promise<void> {
   if (winnerIds.length === 0) return;
   const CHUNK_SIZE = 400;
   for (let i = 0; i < winnerIds.length; i += CHUNK_SIZE) {
@@ -915,9 +966,8 @@ export function clearPrizeWinnersInFirestore(mosqueId: string, winnerIds: string
     for (const id of slice) {
       batch.delete(doc(db, 'mosques', mosqueId, 'prizeWinners', id));
     }
-    batch.commit().catch(() => {});
+    await batch.commit();
   }
-  touchMosqueLastSync(mosqueId).catch(() => {});
 }
 
 /**
@@ -957,16 +1007,18 @@ export async function importBackupToMosqueFirestore(
     }
   }
 
-  // Upsert all imported students preserving exact integer IDs
+  // Upsert all imported students preserving exact integer IDs & optional UUIDs
   for (const s of payload.students) {
     const ref = doc(db, 'mosques', mosqueId, 'students', String(s.id));
     ops.push((b) =>
       b.set(ref, {
         id: s.id,
+        ...(s.uuid ? { uuid: s.uuid } : {}),
         name: s.name,
         phone: s.phone,
         note: s.note,
         createdAt: s.createdAt,
+        updatedAt: s.updatedAt ?? now,
       })
     );
   }
@@ -1107,10 +1159,12 @@ export async function mergeImportToMosqueFirestore(
         ref,
         {
           id: s.id,
+          ...(s.uuid ? { uuid: s.uuid } : {}),
           name: s.name,
           phone: s.phone,
           note: s.note,
           createdAt: s.createdAt,
+          updatedAt: s.updatedAt ?? now,
         },
         { merge: true }
       )

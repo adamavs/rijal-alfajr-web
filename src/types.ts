@@ -10,10 +10,13 @@ export type RecordedStatusValue = 1 | 2 | 3;
 
 export interface Student {
   id: number;
+  uuid?: string;
   name: string;
   phone: string;
   note: string;
   createdAt: number;
+  updatedAt?: number;
+  pendingSync?: boolean;
 }
 
 export interface AttendanceRecord {
@@ -21,15 +24,20 @@ export interface AttendanceRecord {
   dateKey: string; // Gregorian "YYYY-MM-DD"
   status: AttendanceStatusValue;
   morningAdhkar?: boolean;
+  updatedAt?: number;
+  pendingSync?: boolean;
 }
 
 export interface Ambassador {
   id: number;
+  uuid?: string;
   name: string;
   studentId?: number;
   count: number;
   note?: string;
   createdAt: number;
+  updatedAt?: number;
+  pendingSync?: boolean;
 }
 
 export interface PrizeWinner {
@@ -39,6 +47,40 @@ export interface PrizeWinner {
   dateKey: string; // Gregorian "YYYY-MM-DD"
   wonAt: number; // epoch ms
   prizeNote?: string;
+  updatedAt?: number;
+  pendingSync?: boolean;
+}
+
+export type SyncOpType =
+  | 'upsert_student'
+  | 'delete_student'
+  | 'set_attendance'
+  | 'set_morning_adhkar'
+  | 'mark_all_present'
+  | 'upsert_ambassador'
+  | 'delete_ambassador'
+  | 'add_prize_winner'
+  | 'delete_prize_winner'
+  | 'clear_prize_winners';
+
+export interface SyncOutboxItem {
+  opId: string;
+  mosqueId: string;
+  type: SyncOpType;
+  entityKey: string;
+  payload: Record<string, unknown>;
+  createdAt: number;
+  updatedAt: number;
+  retryCount: number;
+  lastError?: string;
+  status: 'pending' | 'failed';
+}
+
+export interface SyncStatusSummary {
+  pendingCount: number;
+  failedCount: number;
+  isSyncing: boolean;
+  lastError: string | null;
 }
 
 export interface BackupPayload {
