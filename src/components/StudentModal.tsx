@@ -1,33 +1,57 @@
 import React, { useEffect, useState } from 'react';
-import { X } from 'lucide-react';
+import { Pin, X } from 'lucide-react';
 import { Student } from '../types';
+import { AutoSplitSupervisorInfo } from '../utils/autoSplit';
 
 interface StudentModalProps {
   isOpen: boolean;
   editingStudent: Student | null;
+  enableAutoSplit: boolean;
+  supervisorInfoList: AutoSplitSupervisorInfo[];
   onClose: () => void;
-  onSave: (payload: { name: string; phone: string; note: string }) => void;
+  onSave: (payload: {
+    name: string;
+    phone: string;
+    note: string;
+    pinnedSupervisorId?: string;
+  }) => void;
 }
 
 export const StudentModal: React.FC<StudentModalProps> = ({
   isOpen,
   editingStudent,
+  enableAutoSplit,
+  supervisorInfoList,
   onClose,
   onSave,
 }) => {
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
   const [note, setNote] = useState('');
+  const [pinnedSupervisorId, setPinnedSupervisorId] = useState('');
   const [error, setError] = useState('');
+
+  const showPinOption =
+    Boolean(editingStudent) && enableAutoSplit && supervisorInfoList.length >= 2;
 
   useEffect(() => {
     if (isOpen) {
       setName(editingStudent?.name ?? '');
       setPhone(editingStudent?.phone ?? '');
       setNote(editingStudent?.note ?? '');
+      if (editingStudent && enableAutoSplit && supervisorInfoList.length >= 2) {
+        const validPin =
+          editingStudent.pinnedSupervisorId &&
+          supervisorInfoList.some((s) => s.id === editingStudent.pinnedSupervisorId)
+            ? editingStudent.pinnedSupervisorId
+            : '';
+        setPinnedSupervisorId(validPin);
+      } else {
+        setPinnedSupervisorId('');
+      }
       setError('');
     }
-  }, [isOpen, editingStudent]);
+  }, [isOpen, editingStudent, enableAutoSplit, supervisorInfoList]);
 
   if (!isOpen) return null;
 
@@ -38,10 +62,14 @@ export const StudentModal: React.FC<StudentModalProps> = ({
       setError('يرجى إدخال اسم الطالب.');
       return;
     }
+    const cleanPin = pinnedSupervisorId.trim() ? pinnedSupervisorId.trim() : undefined;
     onSave({
       name: trimmedName,
       phone: phone.trim(),
       note: note.trim(),
+      ...(showPinOption
+        ? { pinnedSupervisorId: cleanPin }
+        : { pinnedSupervisorId: editingStudent?.pinnedSupervisorId }),
     });
   };
 
@@ -115,6 +143,41 @@ export const StudentModal: React.FC<StudentModalProps> = ({
               </p>
             )}
           </div>
+
+          {showPinOption && (
+            <div>
+              <label
+                htmlFor="student-pinned-supervisor"
+                className="font-display mb-1.5 flex items-center gap-1.5 text-xs font-bold"
+                style={{ color: 'var(--text)' }}
+              >
+                <Pin className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--gold)' }} />
+                <span>تثبيت عند مشرف محدد (اختياري)</span>
+              </label>
+              <select
+                id="student-pinned-supervisor"
+                value={pinnedSupervisorId}
+                onChange={(e) => setPinnedSupervisorId(e.target.value)}
+                className="font-display h-12 w-full rounded-xl border px-3.5 text-sm font-bold outline-none"
+                style={{
+                  backgroundColor: 'var(--card-elevated)',
+                  borderColor: pinnedSupervisorId ? 'var(--gold)' : 'var(--border)',
+                  color: 'var(--text)',
+                }}
+              >
+                <option value="">تلقائي (حسب الترتيب الأبجدي)</option>
+                {supervisorInfoList.map((sup) => (
+                  <option key={sup.id} value={sup.id}>
+                    {sup.displayLabel}
+                  </option>
+                ))}
+              </select>
+              <p className="mt-1.5 text-[11px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+                اتركه «تلقائي» ليبقى ضمن التقسيم الأبجدي المتساوي، أو ثبّته عند مشرف محدد (مثلاً
+                لإبقاء الأخَوين معاً).
+              </p>
+            </div>
+          )}
 
           <div>
             <label

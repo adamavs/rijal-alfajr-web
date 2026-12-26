@@ -1,10 +1,13 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Award, Flame, Medal, Trash2, Trophy } from 'lucide-react';
 import { Student } from '../types';
+import { AutoSplitResult } from '../utils/autoSplit';
 import { getArabicFirstLetter, getRankedAllTimeStats } from '../utils/stats';
+import { GROUP_FILTER_ALL, GroupFilterBar } from './GroupFilterBar';
 
 interface LeaderboardViewProps {
   students: Student[];
+  autoSplit?: AutoSplitResult;
   attendanceIndex: Map<number, Map<string, 1 | 2 | 3>>;
   todayReferenceDate: Date;
   onDeleteStudent: (student: Student) => void;
@@ -33,13 +36,29 @@ const PODIUM_STYLES = [
 
 export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
   students,
+  autoSplit,
   attendanceIndex,
   todayReferenceDate,
   onDeleteStudent,
 }) => {
+  const [selectedGroupId, setSelectedGroupId] = useState<string>(GROUP_FILTER_ALL);
+
+  const isSplitActive = Boolean(autoSplit?.isActive);
+
+  const effectiveGroupId = useMemo(() => {
+    if (!isSplitActive || !autoSplit) return GROUP_FILTER_ALL;
+    if (selectedGroupId === GROUP_FILTER_ALL) return GROUP_FILTER_ALL;
+    return autoSplit.supervisorById.has(selectedGroupId) ? selectedGroupId : GROUP_FILTER_ALL;
+  }, [isSplitActive, autoSplit, selectedGroupId]);
+
+  const scopedStudents = useMemo(() => {
+    if (!isSplitActive || !autoSplit || effectiveGroupId === GROUP_FILTER_ALL) return students;
+    return students.filter((s) => autoSplit.studentToSupervisorId.get(s.id) === effectiveGroupId);
+  }, [students, isSplitActive, autoSplit, effectiveGroupId]);
+
   const ranked = useMemo(
-    () => getRankedAllTimeStats(students, attendanceIndex, todayReferenceDate),
-    [students, attendanceIndex, todayReferenceDate]
+    () => getRankedAllTimeStats(scopedStudents, attendanceIndex, todayReferenceDate),
+    [scopedStudents, attendanceIndex, todayReferenceDate]
   );
 
   const overallMetrics = useMemo(() => {
@@ -107,6 +126,20 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
           </div>
         </div>
       </section>
+
+      {/* Optional Lightweight Supervisor Filter (only when auto-split is enabled) */}
+      {isSplitActive && autoSplit && (
+        <GroupFilterBar
+          groups={autoSplit.supervisors}
+          selectedGroupId={effectiveGroupId}
+          onSelectGroup={setSelectedGroupId}
+          counts={autoSplit.counts}
+          rangeLabelsById={autoSplit.rangeLabelsById}
+          showUnassigned={false}
+          label="المشرف:"
+          compact
+        />
+      )}
 
       {ranked.length === 0 ? (
         <div

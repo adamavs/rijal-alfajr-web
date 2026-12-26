@@ -9,6 +9,7 @@ import {
   Eye,
   EyeOff,
   FileSpreadsheet,
+  FolderKanban,
   Gift,
   KeyRound,
   Mail,
@@ -21,6 +22,7 @@ import {
   Users,
 } from 'lucide-react';
 import { AttendanceStatus, MosqueAggregate, MosqueDoc } from '../types';
+import { getMosqueSupervisors } from '../utils/autoSplit';
 import { formatArabicMonthYear, getMonthPrefix } from '../utils/dates';
 import { buildAttendanceIndex, getStatusFromIndex } from '../utils/stats';
 
@@ -40,6 +42,8 @@ interface SuperAdminDashboardProps {
   onOpenMosqueDevices: (mosque: MosqueDoc) => void;
   onToggleMorningAdhkar: (mosque: MosqueDoc, enabled: boolean) => void;
   onTogglePrizeWheel: (mosque: MosqueDoc, enabled: boolean) => void;
+  onToggleAutoSplit: (mosque: MosqueDoc, enabled: boolean) => void;
+  onManageMosqueGroups: (mosque: MosqueDoc) => void;
   onExportAllExcel: () => void;
   isExportingExcel: boolean;
 }
@@ -87,6 +91,8 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
   onOpenMosqueDevices,
   onToggleMorningAdhkar,
   onTogglePrizeWheel,
+  onToggleAutoSplit,
+  onManageMosqueGroups,
   onExportAllExcel,
   isExportingExcel,
 }) => {
@@ -743,6 +749,97 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                         }}
                       />
                     </button>
+                  </div>
+
+                  {/* Automatic Multi-Supervisor Split Feature Toggle */}
+                  <div
+                    className="space-y-2 rounded-xl border px-3 py-2.5 transition-colors"
+                    style={{
+                      backgroundColor: mosque.enableAutoSplit
+                        ? 'var(--gold-container)'
+                        : 'var(--card-elevated)',
+                      borderColor: mosque.enableAutoSplit
+                        ? 'var(--gold)'
+                        : 'var(--border-subtle)',
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <FolderKanban
+                          className="h-4 w-4 shrink-0"
+                          style={{
+                            color: mosque.enableAutoSplit
+                              ? 'var(--gold)'
+                              : 'var(--text-muted)',
+                          }}
+                        />
+                        <span
+                          className="font-display truncate text-xs font-bold"
+                          style={{
+                            color: mosque.enableAutoSplit
+                              ? 'var(--on-gold-container)'
+                              : 'var(--text)',
+                          }}
+                        >
+                          تقسيم الطلاب تلقائياً بين المشرفين
+                        </span>
+                      </div>
+
+                      <button
+                        type="button"
+                        role="switch"
+                        dir="ltr"
+                        aria-checked={Boolean(mosque.enableAutoSplit)}
+                        aria-label={`تقسيم الطلاب تلقائياً بين المشرفين لـ ${mosque.name}`}
+                        onClick={() =>
+                          onToggleAutoSplit(mosque, !Boolean(mosque.enableAutoSplit))
+                        }
+                        className="relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors duration-200 focus:outline-none"
+                        style={{
+                          backgroundColor: mosque.enableAutoSplit
+                            ? '#F5C249'
+                            : 'var(--surface)',
+                          borderColor: mosque.enableAutoSplit
+                            ? '#F5C249'
+                            : 'var(--border)',
+                        }}
+                      >
+                        <span
+                          className="inline-block h-4 w-4 rounded-full shadow-xs transition-transform duration-200"
+                          style={{
+                            backgroundColor: mosque.enableAutoSplit
+                              ? '#0B182E'
+                              : 'var(--text-muted)',
+                            transform: mosque.enableAutoSplit
+                              ? 'translateX(23px)'
+                              : 'translateX(3px)',
+                          }}
+                        />
+                      </button>
+                    </div>
+
+                    {mosque.enableAutoSplit && (
+                      <div
+                        className="flex items-center justify-between gap-2 border-t pt-2"
+                        style={{ borderColor: 'rgba(245, 194, 73, 0.25)' }}
+                      >
+                        <span
+                          className="font-display truncate text-[11px] font-bold"
+                          style={{ color: 'var(--on-gold-container)' }}
+                        >
+                          {getMosqueSupervisors(mosque)
+                            .map((s) => s.name)
+                            .join(' • ')}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onManageMosqueGroups(mosque)}
+                          className="font-display shrink-0 rounded-lg bg-[#0B182E] px-2.5 py-1 text-[10px] font-extrabold text-[#F5C249] transition-transform active:scale-95"
+                        >
+                          تعديل الأسماء
+                        </button>
+                      </div>
+                    )}
                   </div>
                 </div>
 

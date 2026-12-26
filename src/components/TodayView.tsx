@@ -19,6 +19,7 @@ import {
   Student,
   StudentMonthStats,
 } from '../types';
+import { AutoSplitResult } from '../utils/autoSplit';
 import {
   calculateStudentAllTimeStats,
   compareTodayAttendanceOrder,
@@ -26,6 +27,7 @@ import {
   getMorningAdhkarFromIndex,
   getStatusFromIndex,
 } from '../utils/stats';
+import { GROUP_FILTER_ALL, GroupFilterBar } from './GroupFilterBar';
 
 type AttendanceGroup = 'unmarked' | 'marked';
 
@@ -33,6 +35,9 @@ const GROUP_MOVE_DELAY_MS = 180;
 
 interface TodayViewProps {
   students: Student[];
+  autoSplit: AutoSplitResult;
+  selectedGroupId: string;
+  onSelectGroup: (groupId: string) => void;
   attendanceIndex: Map<number, Map<string, 1 | 2 | 3>>;
   morningAdhkarIndex: Map<number, Set<string>>;
   enableMorningAdhkar: boolean;
@@ -41,7 +46,7 @@ interface TodayViewProps {
   todayReferenceDate: Date;
   onSetStatus: (studentId: number, dateKey: string, status: AttendanceStatusValue) => void;
   onToggleMorningAdhkar: (studentId: number, dateKey: string, enabled: boolean) => void;
-  onMarkAllPresent: () => void;
+  onMarkAllPresent: (targetStudentIds: number[], scopeKey: string) => void;
   onCopyWhatsApp: () => void;
   onShareReport: () => void;
   onAddStudent: () => void;
@@ -49,6 +54,9 @@ interface TodayViewProps {
 
 export const TodayView: React.FC<TodayViewProps> = ({
   students,
+  autoSplit,
+  selectedGroupId,
+  onSelectGroup,
   attendanceIndex,
   morningAdhkarIndex,
   enableMorningAdhkar,
@@ -82,13 +90,33 @@ export const TodayView: React.FC<TodayViewProps> = ({
     };
   }, [clearAllMoveTimers]);
 
+  const isSplitActive = autoSplit.isActive;
+
+  const effectiveGroupId = useMemo(() => {
+    if (!isSplitActive) return GROUP_FILTER_ALL;
+    if (selectedGroupId === GROUP_FILTER_ALL) return GROUP_FILTER_ALL;
+    return autoSplit.supervisorById.has(selectedGroupId) ? selectedGroupId : GROUP_FILTER_ALL;
+  }, [isSplitActive, selectedGroupId, autoSplit.supervisorById]);
+
+  const activeGroupLabel = useMemo(() => {
+    if (!isSplitActive || effectiveGroupId === GROUP_FILTER_ALL) return null;
+    return autoSplit.supervisorById.get(effectiveGroupId)?.displayLabel ?? null;
+  }, [isSplitActive, effectiveGroupId, autoSplit.supervisorById]);
+
+  const groupFilteredStudents = useMemo(() => {
+    if (!isSplitActive || effectiveGroupId === GROUP_FILTER_ALL) return students;
+    return students.filter(
+      (s) => autoSplit.studentToSupervisorId.get(s.id) === effectiveGroupId
+    );
+  }, [students, isSplitActive, effectiveGroupId, autoSplit.studentToSupervisorId]);
+
   const summary = useMemo(() => {
     let present = 0;
     let absent = 0;
     let excused = 0;
     let unrecorded = 0;
 
-    for (const s of students) {
+    for (const s of groupFilteredStudents) {
       const st = getStatusFromIndex(attendanceIndex, s.id, todayKey);
       if (st === AttendanceStatus.PRESENT) present++;
       else if (st === AttendanceStatus.ABSENT) absent++;
@@ -96,16 +124,16 @@ export const TodayView: React.FC<TodayViewProps> = ({
       else unrecorded++;
     }
 
-    const total = students.length;
+    const total = groupFilteredStudents.length;
     const percent = total > 0 ? Math.floor((present * 100) / total) : 0;
     return { present, absent, excused, unrecorded, total, percent };
-  }, [students, attendanceIndex, todayKey]);
+  }, [groupFilteredStudents, attendanceIndex, todayKey]);
 
   const sortedStudentStats = useMemo<StudentMonthStats[]>(() => {
-    return students
+    return groupFilteredStudents
       .map((s) => calculateStudentAllTimeStats(s, attendanceIndex, todayReferenceDate))
       .sort(compareTodayAttendanceOrder);
-  }, [students, attendanceIndex, todayReferenceDate]);
+  }, [groupFilteredStudents, attendanceIndex, todayReferenceDate]);
 
   const filteredStudents = useMemo<StudentMonthStats[]>(() => {
     const q = query.trim().toLowerCase();
@@ -193,8 +221,10 @@ export const TodayView: React.FC<TodayViewProps> = ({
   const handleMarkAllPresent = useCallback(() => {
     clearAllMoveTimers();
     setHoldingGroups({});
-    onMarkAllPresent();
-  }, [clearAllMoveTimers, onMarkAllPresent]);
+    const targetIds = groupFilteredStudents.map((s) => s.id);
+    if (targetIds.length === 0) return;
+    onMarkAllPresent(targetIds, effectiveGroupId);
+  }, [clearAllMoveTimers, groupFilteredStudents, effectiveGroupId, onMarkAllPresent]);
 
   const showAllMarkedBanner =
     summary.total > 0 && summary.unrecorded === 0 && unmarkedStudents.length === 0;
@@ -296,11 +326,29 @@ export const TodayView: React.FC<TodayViewProps> = ({
               </div>
             </div>
 
-            {(student.phone || student.note) && (
+            {(student.phone ||
+              student.note ||
+              (isSplitActive && effectiveGroupId === GROUP_FILTER_ALL)) && (
               <div
-                className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs"
+                className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs"
                 style={{ color: 'var(--text-muted)' }}
               >
+                {isSplitActive && effectiveGroupId === GROUP_FILTER_ALL && (() => {
+                  const supId = autoSplit.studentToSupervisorId.get(student.id);
+                  const supInfo = supId ? autoSplit.supervisorById.get(supId) : undefined;
+                  if (!supInfo) return null;
+                  return (
+                    <span
+                      className="font-display inline-flex items-center rounded-md px-1.5 py-0.5 text-[10px] font-bold"
+                      style={{
+                        backgroundColor: 'var(--gold-container)',
+                        color: 'var(--on-gold-container)',
+                      }}
+                    >
+                      {supInfo.name}
+                    </span>
+                  );
+                })()}
                 {student.phone && (
                   <span className="inline-flex items-center gap-1 tabular-nums" dir="ltr">
                     <Phone className="h-3 w-3 shrink-0" />
@@ -451,6 +499,23 @@ export const TodayView: React.FC<TodayViewProps> = ({
   return (
     <MotionConfig reducedMotion="user">
       <div className="space-y-5">
+        {/* Top Supervisor Quick-Switch Bar (only when auto-split is enabled) */}
+        {isSplitActive && (
+          <GroupFilterBar
+            groups={autoSplit.supervisors}
+            selectedGroupId={effectiveGroupId}
+            onSelectGroup={(gid) => {
+              clearAllMoveTimers();
+              setHoldingGroups({});
+              onSelectGroup(gid);
+            }}
+            counts={autoSplit.counts}
+            rangeLabelsById={autoSplit.rangeLabelsById}
+            showUnassigned={false}
+            label="قائمة المشرف:"
+          />
+        )}
+
         {/* Dawn Horizon Hero Banner */}
         <section className="fajr-banner-gradient relative overflow-hidden rounded-3xl p-5 text-white shadow-lg sm:p-6">
           {/* Subtle decorative dawn arc & mosque silhouette */}
@@ -475,7 +540,9 @@ export const TodayView: React.FC<TodayViewProps> = ({
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <p className="font-display text-xs font-semibold text-[#FFE199]">
-                  تحضير صلاة الفجر اليوم
+                  {activeGroupLabel
+                    ? `تحضير صلاة الفجر اليوم · ${activeGroupLabel}`
+                    : 'تحضير صلاة الفجر اليوم'}
                 </p>
                 <h2 className="font-display mt-0.5 text-xl font-extrabold text-white sm:text-2xl">
                   {todayDateLabel}
@@ -554,11 +621,11 @@ export const TodayView: React.FC<TodayViewProps> = ({
               <button
                 type="button"
                 onClick={handleMarkAllPresent}
-                disabled={students.length === 0}
+                disabled={groupFilteredStudents.length === 0}
                 className="font-display flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-[#34D399]/40 bg-[#0E3829]/70 px-4 py-2.5 text-sm font-bold text-[#6EE7B7] transition-colors hover:bg-[#0E3829] disabled:opacity-45 active:scale-[0.98] whitespace-nowrap"
               >
                 <CheckCheck className="h-4 w-4 shrink-0" />
-                <span>تحضير الكل</span>
+                <span>{activeGroupLabel ? 'تحضير المجموعة' : 'تحضير الكل'}</span>
               </button>
             </div>
           </div>
@@ -658,7 +725,11 @@ export const TodayView: React.FC<TodayViewProps> = ({
                     color: 'var(--present)',
                   }}
                 >
-                  <span>✓ تم تحضير جميع طلاب المسجد لهذا اليوم</span>
+                  <span>
+                    {activeGroupLabel
+                      ? `✓ تم تحضير جميع طلاب (${activeGroupLabel}) لهذا اليوم`
+                      : '✓ تم تحضير جميع طلاب المسجد لهذا اليوم'}
+                  </span>
                 </motion.div>
               )}
             </AnimatePresence>

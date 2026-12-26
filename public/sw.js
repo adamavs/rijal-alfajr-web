@@ -1,4 +1,4 @@
-const CACHE_NAME = 'rijal-al-fajr-v19';
+const CACHE_NAME = 'rijal-al-fajr-v21';
 const SYNC_DB_NAME = 'rijal_al_fajr_sync_db';
 const SYNC_DB_VERSION = 1;
 const OUTBOX_STORE = 'outbox';
@@ -244,7 +244,22 @@ async function executeOutboxItemViaRest(item, projectId, idToken) {
         createdAt: fsInt(s.createdAt || now),
         updatedAt: fsInt(s.updatedAt || now),
       };
-      const mask = ['id', 'name', 'phone', 'note', 'createdAt', 'updatedAt'];
+      const mask = [
+        'id',
+        'name',
+        'phone',
+        'note',
+        'groupId',
+        'pinnedSupervisorId',
+        'createdAt',
+        'updatedAt',
+      ];
+      if (typeof s.groupId === 'string' && s.groupId.trim()) {
+        fields.groupId = fsString(s.groupId.trim());
+      }
+      if (typeof s.pinnedSupervisorId === 'string' && s.pinnedSupervisorId.trim()) {
+        fields.pinnedSupervisorId = fsString(s.pinnedSupervisorId.trim());
+      }
       if (s.uuid) {
         fields.uuid = fsString(s.uuid);
         mask.push('uuid');
@@ -461,6 +476,71 @@ async function executeOutboxItemViaRest(item, projectId, idToken) {
         const url = `${mPath}/prizeWinners/${encodeURIComponent(String(id))}`;
         await firestoreRestRequest(url, 'DELETE', idToken, null, true);
       }
+      return;
+    }
+
+    case 'update_mosque_groups': {
+      const rawGroups = Array.isArray(payload.groups) ? payload.groups : [];
+      const values = rawGroups
+        .filter((g) => g && typeof g.id === 'string' && g.id.trim() && typeof g.name === 'string' && g.name.trim())
+        .map((g) => ({
+          mapValue: {
+            fields: {
+              id: fsString(g.id.trim()),
+              name: fsString(g.name.trim()),
+            },
+          },
+        }));
+      const url = `${mPath}?${buildMaskQuery(['groups', 'lastSyncAt'])}`;
+      await firestoreRestRequest(
+        url,
+        'PATCH',
+        idToken,
+        {
+          fields: {
+            groups: { arrayValue: { values } },
+            lastSyncAt: fsInt(now),
+          },
+        },
+        false
+      );
+      return;
+    }
+
+    case 'update_mosque_auto_split': {
+      const enableAutoSplit = Boolean(payload.enableAutoSplit);
+      const rawSupervisors = Array.isArray(payload.supervisors) ? payload.supervisors : [];
+      const values = rawSupervisors
+        .filter(
+          (g) =>
+            g &&
+            typeof g.id === 'string' &&
+            g.id.trim() &&
+            typeof g.name === 'string' &&
+            g.name.trim()
+        )
+        .map((g) => ({
+          mapValue: {
+            fields: {
+              id: fsString(g.id.trim()),
+              name: fsString(g.name.trim()),
+            },
+          },
+        }));
+      const url = `${mPath}?${buildMaskQuery(['enableAutoSplit', 'supervisors', 'lastSyncAt'])}`;
+      await firestoreRestRequest(
+        url,
+        'PATCH',
+        idToken,
+        {
+          fields: {
+            enableAutoSplit: fsBool(enableAutoSplit),
+            supervisors: { arrayValue: { values } },
+            lastSyncAt: fsInt(now),
+          },
+        },
+        false
+      );
       return;
     }
 

@@ -25,6 +25,7 @@ import {
   CachedSession,
   DeviceDoc,
   MosqueDoc,
+  MosqueGroup,
   PrizeWinner,
   RecordedStatusValue,
   Student,
@@ -41,6 +42,22 @@ const MOSQUE_CACHE_PREFIX = 'rijal_al_fajr_mosque_cache_';
 // Local Session & Mosque Mirror Cache (Instant Offline Boot)
 // ============================================================================
 
+export function sanitizeMosqueGroups(raw: unknown): MosqueGroup[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const result: MosqueGroup[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const id = typeof rec.id === 'string' ? rec.id.trim() : '';
+    const name = typeof rec.name === 'string' ? rec.name.trim() : '';
+    if (!id || !name || seen.has(id)) continue;
+    seen.add(id);
+    result.push({ id, name });
+  }
+  return result;
+}
+
 export function loadCachedSession(): CachedSession | null {
   try {
     const raw = localStorage.getItem(SESSION_STORAGE_KEY);
@@ -55,6 +72,9 @@ export function loadCachedSession(): CachedSession | null {
       mosqueName: typeof parsed.mosqueName === 'string' ? parsed.mosqueName : null,
       enableMorningAdhkar: Boolean(parsed.enableMorningAdhkar),
       enablePrizeWheel: Boolean(parsed.enablePrizeWheel),
+      enableAutoSplit: Boolean(parsed.enableAutoSplit),
+      supervisors: sanitizeMosqueGroups(parsed.supervisors),
+      groups: sanitizeMosqueGroups(parsed.groups),
     };
   } catch {
     return null;
@@ -138,6 +158,9 @@ export function parseMosqueDoc(id: string, data: DocumentData): MosqueDoc {
       typeof data.supervisorPassword === 'string' ? data.supervisorPassword : '',
     enableMorningAdhkar: Boolean(data.enableMorningAdhkar),
     enablePrizeWheel: Boolean(data.enablePrizeWheel),
+    enableAutoSplit: Boolean(data.enableAutoSplit),
+    supervisors: sanitizeMosqueGroups(data.supervisors),
+    groups: sanitizeMosqueGroups(data.groups),
     createdAt: toEpochMillis(data.createdAt, now),
     lastSyncAt: toEpochMillis(data.lastSyncAt, toEpochMillis(data.createdAt, now)),
   };
@@ -154,6 +177,12 @@ export function parseStudentsSnapshot(snap: QuerySnapshot<DocumentData>): Studen
     const name = typeof raw.name === 'string' ? raw.name.trim() : '';
     if (!Number.isFinite(numericId) || numericId <= 0 || !name) continue;
     const uuid = typeof raw.uuid === 'string' && raw.uuid.trim() ? raw.uuid.trim() : undefined;
+    const groupId =
+      typeof raw.groupId === 'string' && raw.groupId.trim() ? raw.groupId.trim() : undefined;
+    const pinnedSupervisorId =
+      typeof raw.pinnedSupervisorId === 'string' && raw.pinnedSupervisorId.trim()
+        ? raw.pinnedSupervisorId.trim()
+        : undefined;
     const createdAt = toEpochMillis(raw.createdAt, Date.now());
     const updatedAt = toEpochMillis(raw.updatedAt, createdAt);
     list.push({
@@ -162,6 +191,8 @@ export function parseStudentsSnapshot(snap: QuerySnapshot<DocumentData>): Studen
       name,
       phone: typeof raw.phone === 'string' ? raw.phone.trim() : '',
       note: typeof raw.note === 'string' ? raw.note.trim() : '',
+      ...(groupId ? { groupId } : {}),
+      ...(pinnedSupervisorId ? { pinnedSupervisorId } : {}),
       createdAt,
       updatedAt,
       pendingSync: false,
@@ -463,6 +494,9 @@ export async function createMosqueDocument(
     supervisorPassword,
     enableMorningAdhkar: false,
     enablePrizeWheel: false,
+    enableAutoSplit: false,
+    supervisors: [],
+    groups: [],
     createdAt: now,
     lastSyncAt: now,
   });
@@ -473,6 +507,9 @@ export async function createMosqueDocument(
     supervisorPassword,
     enableMorningAdhkar: false,
     enablePrizeWheel: false,
+    enableAutoSplit: false,
+    supervisors: [],
+    groups: [],
     createdAt: now,
     lastSyncAt: now,
   };
@@ -544,6 +581,40 @@ export async function updateMosquePrizeWheel(
   } else {
     writePromise.catch(() => {});
   }
+}
+
+export async function updateMosqueGroupsInFirestore(
+  mosqueId: string,
+  groups: MosqueGroup[]
+): Promise<void> {
+  const mosqueRef = doc(db, 'mosques', mosqueId);
+  const cleanGroups = sanitizeMosqueGroups(groups);
+  await setDoc(
+    mosqueRef,
+    {
+      groups: cleanGroups,
+      lastSyncAt: Date.now(),
+    },
+    { merge: true }
+  );
+}
+
+export async function updateMosqueAutoSplitInFirestore(
+  mosqueId: string,
+  enableAutoSplit: boolean,
+  supervisors: MosqueGroup[]
+): Promise<void> {
+  const mosqueRef = doc(db, 'mosques', mosqueId);
+  const cleanSupervisors = sanitizeMosqueGroups(supervisors);
+  await setDoc(
+    mosqueRef,
+    {
+      enableAutoSplit: Boolean(enableAutoSplit),
+      supervisors: cleanSupervisors,
+      lastSyncAt: Date.now(),
+    },
+    { merge: true }
+  );
 }
 
 /**
@@ -766,6 +837,14 @@ export async function upsertStudentInFirestore(mosqueId: string, student: Studen
     name: student.name,
     phone: student.phone,
     note: student.note,
+    groupId:
+      typeof student.groupId === 'string' && student.groupId.trim()
+        ? student.groupId.trim()
+        : deleteField(),
+    pinnedSupervisorId:
+      typeof student.pinnedSupervisorId === 'string' && student.pinnedSupervisorId.trim()
+        ? student.pinnedSupervisorId.trim()
+        : deleteField(),
     createdAt: student.createdAt,
     updatedAt: student.updatedAt ?? Date.now(),
   };
@@ -1017,6 +1096,8 @@ export async function importBackupToMosqueFirestore(
         name: s.name,
         phone: s.phone,
         note: s.note,
+        ...(s.groupId ? { groupId: s.groupId } : {}),
+        ...(s.pinnedSupervisorId ? { pinnedSupervisorId: s.pinnedSupervisorId } : {}),
         createdAt: s.createdAt,
         updatedAt: s.updatedAt ?? now,
       })
@@ -1163,6 +1244,8 @@ export async function mergeImportToMosqueFirestore(
           name: s.name,
           phone: s.phone,
           note: s.note,
+          ...(s.groupId ? { groupId: s.groupId } : {}),
+          ...(s.pinnedSupervisorId ? { pinnedSupervisorId: s.pinnedSupervisorId } : {}),
           createdAt: s.createdAt,
           updatedAt: s.updatedAt ?? now,
         },

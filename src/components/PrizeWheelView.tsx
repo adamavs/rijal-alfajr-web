@@ -11,14 +11,17 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { AttendanceStatus, PrizeWinner, Student } from '../types';
+import { AutoSplitResult } from '../utils/autoSplit';
 import { formatArabicMonthYear, getMonthPrefix } from '../utils/dates';
 import { getStatusFromIndex } from '../utils/stats';
+import { GROUP_FILTER_ALL, GroupFilterBar } from './GroupFilterBar';
 
 type FilterMode = 'present_today' | 'month_min' | 'all';
 
 interface PrizeWheelViewProps {
   mosqueName: string;
   students: Student[];
+  autoSplit?: AutoSplitResult;
   attendanceIndex: Map<number, Map<string, 1 | 2 | 3>>;
   todayKey: string;
   todayReferenceDate: Date;
@@ -95,6 +98,7 @@ function truncateArabicLabel(name: string, maxChars: number): string {
 export const PrizeWheelView: React.FC<PrizeWheelViewProps> = ({
   mosqueName,
   students,
+  autoSplit,
   attendanceIndex,
   todayKey,
   todayReferenceDate,
@@ -104,6 +108,7 @@ export const PrizeWheelView: React.FC<PrizeWheelViewProps> = ({
   onClearWinners,
 }) => {
   const [filterMode, setFilterMode] = useState<FilterMode>('present_today');
+  const [selectedGroupId, setSelectedGroupId] = useState<string>(GROUP_FILTER_ALL);
   const [minMonthDays, setMinMonthDays] = useState<number>(5);
   const [excludePreviousWinners, setExcludePreviousWinners] = useState<boolean>(true);
   const [weightedByAttendance, setWeightedByAttendance] = useState<boolean>(false);
@@ -226,9 +231,22 @@ export const PrizeWheelView: React.FC<PrizeWheelViewProps> = ({
     [prizeWinners]
   );
 
+  const isSplitActive = Boolean(autoSplit?.isActive);
+
+  const effectiveGroupId = useMemo(() => {
+    if (!isSplitActive || !autoSplit) return GROUP_FILTER_ALL;
+    if (selectedGroupId === GROUP_FILTER_ALL) return GROUP_FILTER_ALL;
+    return autoSplit.supervisorById.has(selectedGroupId) ? selectedGroupId : GROUP_FILTER_ALL;
+  }, [isSplitActive, autoSplit, selectedGroupId]);
+
+  const scopedStudents = useMemo(() => {
+    if (!isSplitActive || !autoSplit || effectiveGroupId === GROUP_FILTER_ALL) return students;
+    return students.filter((s) => autoSplit.studentToSupervisorId.get(s.id) === effectiveGroupId);
+  }, [students, isSplitActive, autoSplit, effectiveGroupId]);
+
   // Compute student attendance counts once per data change
   const enrichedStudents = useMemo(() => {
-    return students.map((student) => {
+    return scopedStudents.map((student) => {
       const studentMap = attendanceIndex.get(student.id);
       let allTimePresent = 0;
       let monthPresent = 0;
@@ -251,7 +269,7 @@ export const PrizeWheelView: React.FC<PrizeWheelViewProps> = ({
         isPresentToday,
       };
     });
-  }, [students, attendanceIndex, currentMonthPrefix, todayKey]);
+  }, [scopedStudents, attendanceIndex, currentMonthPrefix, todayKey]);
 
   const { segments, excludedCount } = useMemo(() => {
     const safeMin = Math.max(1, Math.min(31, Number.isFinite(minMonthDays) ? minMonthDays : 1));
@@ -651,6 +669,22 @@ export const PrizeWheelView: React.FC<PrizeWheelViewProps> = ({
           </div>
         </div>
       </section>
+
+      {/* Optional Lightweight Supervisor Filter (only when auto-split is enabled) */}
+      {isSplitActive && autoSplit && (
+        <GroupFilterBar
+          groups={autoSplit.supervisors}
+          selectedGroupId={effectiveGroupId}
+          onSelectGroup={(gid) => {
+            if (!isSpinning) setSelectedGroupId(gid);
+          }}
+          counts={autoSplit.counts}
+          rangeLabelsById={autoSplit.rangeLabelsById}
+          showUnassigned={false}
+          label="نطاق القرعة:"
+          compact
+        />
+      )}
 
       {/* Main Content Grid: Smart Filters + Wheel + Winners */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 lg:items-start">

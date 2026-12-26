@@ -1,6 +1,7 @@
 import {
   Ambassador,
   AttendanceStatusValue,
+  MosqueGroup,
   PrizeWinner,
   Student,
   SyncOpType,
@@ -17,6 +18,8 @@ import {
   setAttendanceStatusInFirestore,
   setMorningAdhkarInFirestore,
   touchMosqueLastSyncInFirestore,
+  updateMosqueAutoSplitInFirestore,
+  updateMosqueGroupsInFirestore,
   upsertAmbassadorInFirestore,
   upsertStudentInFirestore,
 } from './firestoreService';
@@ -182,6 +185,19 @@ async function executeOutboxItem(item: SyncOutboxItem): Promise<void> {
       await clearPrizeWinnersInFirestore(mosqueId, winnerIds);
       break;
     }
+    case 'update_mosque_groups': {
+      const groups = Array.isArray(payload.groups) ? (payload.groups as MosqueGroup[]) : [];
+      await updateMosqueGroupsInFirestore(mosqueId, groups);
+      break;
+    }
+    case 'update_mosque_auto_split': {
+      const enableAutoSplit = Boolean(payload.enableAutoSplit);
+      const supervisors = Array.isArray(payload.supervisors)
+        ? (payload.supervisors as MosqueGroup[])
+        : [];
+      await updateMosqueAutoSplitInFirestore(mosqueId, enableAutoSplit, supervisors);
+      break;
+    }
     default:
       break;
   }
@@ -280,7 +296,15 @@ export async function flushOutbox(mosqueId?: string): Promise<FlushResult> {
     if (remainingTarget.length > 0) {
       void registerBackgroundSync();
       if (typeof navigator !== 'undefined' && navigator.onLine) {
-        scheduleAutoRetry();
+        const hasFreshPending = remainingTarget.some((o) => o.status !== 'failed');
+        if (hasFreshPending && failedCount === 0) {
+          // Follow-up flush for ops enqueued while this flush was running
+          window.setTimeout(() => {
+            void flushOutbox(mosqueId);
+          }, 150);
+        } else {
+          scheduleAutoRetry();
+        }
       }
     }
 
@@ -313,6 +337,28 @@ export function enqueueAndSyncOp(params: {
     emitStatus();
     if (typeof navigator === 'undefined' || navigator.onLine) {
       void flushOutbox(params.mosqueId);
+    }
+  });
+}
+
+/**
+ * Batch entry point for multi-student mutations (such as 50/50 equal split or quick bulk assign):
+ * Persists ALL operations into IndexedDB outbox first, then triggers a single clean flush.
+ */
+export function enqueueAndSyncOpsBatch(
+  items: Array<{
+    mosqueId: string;
+    type: SyncOpType;
+    entityKey: string;
+    payload: Record<string, unknown>;
+  }>
+): void {
+  if (items.length === 0) return;
+  const mosqueId = items[0].mosqueId;
+  void Promise.all(items.map((item) => enqueueSyncOp(item))).then(() => {
+    emitStatus();
+    if (typeof navigator === 'undefined' || navigator.onLine) {
+      void flushOutbox(mosqueId);
     }
   });
 }

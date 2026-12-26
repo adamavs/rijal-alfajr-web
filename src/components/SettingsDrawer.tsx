@@ -4,6 +4,7 @@ import {
   Download,
   FileJson,
   FileSpreadsheet,
+  FolderKanban,
   HardDriveUpload,
   Share2,
   Smartphone,
@@ -17,7 +18,11 @@ interface SettingsDrawerProps {
   monthLabel: string;
   studentCount: number;
   recordCount: number;
+  enableAutoSplit: boolean;
+  supervisors: Array<{ id: string; name: string }>;
   onClose: () => void;
+  onToggleAutoSplit: (enabled: boolean) => void;
+  onManageGroups: () => void;
   onCopyWhatsApp: () => void;
   onShareReport: () => void;
   onExportExcel: (scope?: ExcelExportScope) => void;
@@ -32,7 +37,11 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   monthLabel,
   studentCount,
   recordCount,
+  enableAutoSplit,
+  supervisors,
   onClose,
+  onToggleAutoSplit,
+  onManageGroups,
   onCopyWhatsApp,
   onShareReport,
   onExportExcel,
@@ -182,6 +191,103 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                 </div>
               </div>
             </button>
+          </div>
+
+          {/* Group 1.5: Optional Automatic Multi-Supervisor Split */}
+          <div className="space-y-2.5">
+            <h3
+              className="font-display text-xs font-extrabold"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              إعدادات المسجد (اختياري)
+            </h3>
+
+            <div
+              className="space-y-3 rounded-2xl border p-3.5 transition-colors"
+              style={{
+                backgroundColor: enableAutoSplit ? 'var(--gold-container)' : 'var(--card-elevated)',
+                borderColor: enableAutoSplit ? 'var(--gold)' : 'var(--border-subtle)',
+              }}
+            >
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex min-w-0 items-center gap-3">
+                  <span
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl"
+                    style={{
+                      backgroundColor: enableAutoSplit ? '#F5C249' : 'var(--surface)',
+                      color: enableAutoSplit ? '#0B182E' : 'var(--gold)',
+                    }}
+                  >
+                    <FolderKanban className="h-5 w-5" />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div
+                      className="font-display text-sm font-bold"
+                      style={{ color: enableAutoSplit ? 'var(--on-gold-container)' : 'var(--text)' }}
+                    >
+                      تقسيم الطلاب تلقائياً بين المشرفين
+                    </div>
+                    <div
+                      className="text-xs"
+                      style={{
+                        color: enableAutoSplit ? 'var(--on-gold-container)' : 'var(--text-muted)',
+                        opacity: enableAutoSplit ? 0.82 : 1,
+                      }}
+                    >
+                      {enableAutoSplit
+                        ? 'مفعّل · توزيع أبجدي متساوٍ وتلقائي'
+                        : 'اختياري للمساجد التي تضم أكثر من مشرف'}
+                    </div>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  role="switch"
+                  dir="ltr"
+                  aria-checked={enableAutoSplit}
+                  aria-label="تقسيم الطلاب تلقائياً بين المشرفين"
+                  onClick={() => onToggleAutoSplit(!enableAutoSplit)}
+                  className="relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors duration-200 focus:outline-none"
+                  style={{
+                    backgroundColor: enableAutoSplit ? '#F5C249' : 'var(--surface)',
+                    borderColor: enableAutoSplit ? '#F5C249' : 'var(--border)',
+                  }}
+                >
+                  <span
+                    className="inline-block h-4 w-4 rounded-full shadow-xs transition-transform duration-200"
+                    style={{
+                      backgroundColor: enableAutoSplit ? '#0B182E' : 'var(--text-muted)',
+                      transform: enableAutoSplit ? 'translateX(23px)' : 'translateX(3px)',
+                    }}
+                  />
+                </button>
+              </div>
+
+              {enableAutoSplit && (
+                <div
+                  className="flex items-center justify-between gap-2 border-t pt-2.5"
+                  style={{ borderColor: 'rgba(245, 194, 73, 0.25)' }}
+                >
+                  <div
+                    className="font-display truncate text-xs font-bold"
+                    style={{ color: 'var(--on-gold-container)' }}
+                  >
+                    {supervisors.map((s) => s.name).join(' • ')}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onManageGroups();
+                    }}
+                    className="font-display shrink-0 rounded-lg bg-[#0B182E] px-2.5 py-1 text-[11px] font-extrabold text-[#F5C249] transition-transform active:scale-95"
+                  >
+                    تعديل الأسماء
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
 
           {/* Group 2: Excel & Table Exports */}

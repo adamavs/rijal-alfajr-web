@@ -1,37 +1,80 @@
 import React, { useMemo, useState } from 'react';
-import { Flame, Pencil, Phone, Search, StickyNote, Trash2, UserPlus, Users } from 'lucide-react';
+import {
+  Flame,
+  FolderKanban,
+  Pencil,
+  Phone,
+  Pin,
+  Search,
+  StickyNote,
+  Trash2,
+  UserPlus,
+  Users,
+} from 'lucide-react';
 import { Student } from '../types';
+import { AutoSplitResult } from '../utils/autoSplit';
 import { calculateStudentAllTimeStats, getArabicFirstLetter } from '../utils/stats';
+import { GROUP_FILTER_ALL, GroupFilterBar } from './GroupFilterBar';
 
 interface StudentsViewProps {
   students: Student[];
+  autoSplit: AutoSplitResult;
   attendanceIndex: Map<number, Map<string, 1 | 2 | 3>>;
   todayReferenceDate: Date;
   onAddStudent: () => void;
   onEditStudent: (student: Student) => void;
   onDeleteStudent: (student: Student) => void;
+  onManageGroups: () => void;
 }
 
 export const StudentsView: React.FC<StudentsViewProps> = ({
   students,
+  autoSplit,
   attendanceIndex,
   todayReferenceDate,
   onAddStudent,
   onEditStudent,
   onDeleteStudent,
+  onManageGroups,
 }) => {
   const [query, setQuery] = useState('');
+  const [selectedSupervisorId, setSelectedSupervisorId] = useState<string>(GROUP_FILTER_ALL);
+
+  const isSplitActive = autoSplit.isActive;
+
+  const effectiveSupervisorId = useMemo(() => {
+    if (!isSplitActive) return GROUP_FILTER_ALL;
+    if (selectedSupervisorId === GROUP_FILTER_ALL) return GROUP_FILTER_ALL;
+    return autoSplit.supervisorById.has(selectedSupervisorId)
+      ? selectedSupervisorId
+      : GROUP_FILTER_ALL;
+  }, [isSplitActive, selectedSupervisorId, autoSplit.supervisorById]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return students;
-    return students.filter(
-      (s) =>
+    return students.filter((s) => {
+      if (isSplitActive && effectiveSupervisorId !== GROUP_FILTER_ALL) {
+        const assignedId = autoSplit.studentToSupervisorId.get(s.id);
+        if (assignedId !== effectiveSupervisorId) return false;
+      }
+      if (!q) return true;
+      const assignedId = autoSplit.studentToSupervisorId.get(s.id);
+      const supName = assignedId ? autoSplit.supervisorById.get(assignedId)?.name ?? '' : '';
+      return (
         s.name.toLowerCase().includes(q) ||
         s.phone.toLowerCase().includes(q) ||
-        s.note.toLowerCase().includes(q)
-    );
-  }, [students, query]);
+        s.note.toLowerCase().includes(q) ||
+        supName.toLowerCase().includes(q)
+      );
+    });
+  }, [
+    students,
+    query,
+    isSplitActive,
+    effectiveSupervisorId,
+    autoSplit.studentToSupervisorId,
+    autoSplit.supervisorById,
+  ]);
 
   return (
     <div className="space-y-5">
@@ -67,19 +110,50 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={onAddStudent}
-          className="font-display flex h-11 items-center justify-center gap-2 rounded-xl px-5 text-sm font-bold transition-transform active:scale-[0.98] whitespace-nowrap"
-          style={{
-            backgroundColor: 'var(--primary)',
-            color: 'var(--bg)',
-          }}
-        >
-          <UserPlus className="h-4 w-4 shrink-0" />
-          <span>إضافة طالب</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {isSplitActive && (
+            <button
+              type="button"
+              onClick={onManageGroups}
+              className="font-display flex h-11 items-center justify-center gap-1.5 rounded-xl border px-3.5 text-xs font-bold transition-transform active:scale-[0.98] whitespace-nowrap sm:text-sm"
+              style={{
+                backgroundColor: 'var(--card-elevated)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text)',
+              }}
+            >
+              <FolderKanban className="h-4 w-4 shrink-0" style={{ color: 'var(--gold)' }} />
+              <span>المشرفون</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={onAddStudent}
+            className="font-display flex h-11 flex-1 items-center justify-center gap-2 rounded-xl px-5 text-sm font-bold transition-transform active:scale-[0.98] whitespace-nowrap sm:flex-none"
+            style={{
+              backgroundColor: 'var(--primary)',
+              color: 'var(--bg)',
+            }}
+          >
+            <UserPlus className="h-4 w-4 shrink-0" />
+            <span>إضافة طالب</span>
+          </button>
+        </div>
       </section>
+
+      {/* Automatic Continuous Split Filter Chips with Letter Ranges & Counts (only when enabled) */}
+      {isSplitActive && (
+        <GroupFilterBar
+          groups={autoSplit.supervisors}
+          selectedGroupId={effectiveSupervisorId}
+          onSelectGroup={setSelectedSupervisorId}
+          counts={autoSplit.counts}
+          rangeLabelsById={autoSplit.rangeLabelsById}
+          showUnassigned={false}
+          label="التقسيم التلقائي:"
+        />
+      )}
 
       {/* Search Bar */}
       <div className="relative">
@@ -145,6 +219,18 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                 ? 'var(--excused)'
                 : 'var(--absent)';
 
+            const assignedSupId = isSplitActive
+              ? autoSplit.studentToSupervisorId.get(student.id)
+              : undefined;
+            const assignedSup = assignedSupId
+              ? autoSplit.supervisorById.get(assignedSupId)
+              : undefined;
+            const isPinned = Boolean(
+              isSplitActive &&
+                student.pinnedSupervisorId &&
+                student.pinnedSupervisorId === assignedSupId
+            );
+
             return (
               <article
                 key={student.id}
@@ -167,12 +253,31 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                     </div>
 
                     <div className="min-w-0">
-                      <h3
-                        className="font-display truncate text-base font-bold"
-                        style={{ color: 'var(--text)' }}
-                      >
-                        {student.name}
-                      </h3>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <h3
+                          className="font-display truncate text-base font-bold"
+                          style={{ color: 'var(--text)' }}
+                        >
+                          {student.name}
+                        </h3>
+                        {assignedSup && (
+                          <span
+                            className="font-display inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] font-extrabold"
+                            style={{
+                              backgroundColor: 'var(--gold-container)',
+                              color: 'var(--on-gold-container)',
+                            }}
+                            title={
+                              isPinned
+                                ? `مثبّت يدوياً عند ${assignedSup.name}`
+                                : `موزّع تلقائياً عند ${assignedSup.displayLabel}`
+                            }
+                          >
+                            {isPinned && <Pin className="h-2.5 w-2.5 shrink-0" />}
+                            <span>{assignedSup.name}</span>
+                          </span>
+                        )}
+                      </div>
 
                       {student.phone && (
                         <div

@@ -12,6 +12,7 @@ import {
   DeviceDoc,
   MosqueAggregate,
   MosqueDoc,
+  MosqueGroup,
   PrizeWinner,
   Student,
   SyncStatusSummary,
@@ -32,7 +33,9 @@ import {
   AppDataState,
   createEmptyAppDataState,
   exportBackupJsonFile,
+  loadSelectedGroupForMosque,
   loadThemeMode,
+  saveSelectedGroupForMosque,
   saveThemeMode,
   validateAndParseBackup,
 } from './utils/storage';
@@ -80,6 +83,7 @@ import {
 } from './services/firestoreService';
 import {
   enqueueAndSyncOp,
+  enqueueAndSyncOpsBatch,
   flushOutbox,
   refreshSyncStatusFromIDB,
   setSyncStatusScopeMosque,
@@ -125,6 +129,9 @@ import { EditMosqueModal } from './components/EditMosqueModal';
 import { MosqueDevicesModal } from './components/MosqueDevicesModal';
 import { ExcelImportModal } from './components/ExcelImportModal';
 import { PrizeWheelView } from './components/PrizeWheelView';
+import { ManageGroupsModal } from './components/ManageGroupsModal';
+import { GROUP_FILTER_ALL } from './components/GroupFilterBar';
+import { computeAutoSplit, getMosqueSupervisors } from './utils/autoSplit';
 
 function getInitialMosqueFromSession(session: CachedSession | null): MosqueDoc | null {
   if (!session?.mosqueId) return null;
@@ -134,6 +141,9 @@ function getInitialMosqueFromSession(session: CachedSession | null): MosqueDoc |
     supervisorEmail: session.email,
     enableMorningAdhkar: Boolean(session.enableMorningAdhkar),
     enablePrizeWheel: Boolean(session.enablePrizeWheel),
+    enableAutoSplit: Boolean(session.enableAutoSplit),
+    supervisors: session.supervisors ?? [],
+    groups: session.groups ?? [],
     createdAt: 0,
     lastSyncAt: 0,
   };
@@ -229,6 +239,30 @@ export default function App() {
   const [deletingAmbassador, setDeletingAmbassador] = useState<Ambassador | null>(null);
   const [parsedExcelWorkbook, setParsedExcelWorkbook] = useState<ParsedExcelWorkbook | null>(null);
   const [isImportingExcel, setIsImportingExcel] = useState(false);
+  const [managingGroupsMosqueId, setManagingGroupsMosqueId] = useState<string | null>(null);
+
+  // Per-device selected supervisor/group filter for TodayView
+  const [selectedTodayGroupId, setSelectedTodayGroupId] = useState<string>(() =>
+    initialSession?.mosqueId
+      ? loadSelectedGroupForMosque(initialSession.mosqueId)
+      : GROUP_FILTER_ALL
+  );
+
+  useEffect(() => {
+    if (activeMosque?.id) {
+      setSelectedTodayGroupId(loadSelectedGroupForMosque(activeMosque.id));
+    } else {
+      setSelectedTodayGroupId(GROUP_FILTER_ALL);
+    }
+  }, [activeMosque?.id]);
+
+  const handleSelectTodayGroup = useCallback((groupId: string) => {
+    setSelectedTodayGroupId(groupId);
+    const mosqueId = activeMosqueRef.current?.id;
+    if (mosqueId) {
+      saveSelectedGroupForMosque(mosqueId, groupId);
+    }
+  }, []);
 
   // Automatically fall back to 'today' if Prize Wheel is disabled for the active mosque
   useEffect(() => {
@@ -395,6 +429,9 @@ export default function App() {
           mosqueName: currentMosque?.name ?? null,
           enableMorningAdhkar: Boolean(currentMosque?.enableMorningAdhkar),
           enablePrizeWheel: Boolean(currentMosque?.enablePrizeWheel),
+          enableAutoSplit: Boolean(currentMosque?.enableAutoSplit),
+          supervisors: currentMosque?.supervisors ?? [],
+          groups: currentMosque?.groups ?? [],
         };
         setSession(nextSession);
         saveCachedSession(nextSession);
@@ -440,6 +477,9 @@ export default function App() {
               mosqueName: mosque.name,
               enableMorningAdhkar: Boolean(mosque.enableMorningAdhkar),
               enablePrizeWheel: Boolean(mosque.enablePrizeWheel),
+              enableAutoSplit: Boolean(mosque.enableAutoSplit),
+              supervisors: mosque.supervisors ?? [],
+              groups: mosque.groups ?? [],
             };
             setSession(nextSession);
             saveCachedSession(nextSession);
@@ -865,6 +905,9 @@ export default function App() {
           mosqueName: mosque.name,
           enableMorningAdhkar: Boolean(mosque.enableMorningAdhkar),
           enablePrizeWheel: Boolean(mosque.enablePrizeWheel),
+          enableAutoSplit: Boolean(mosque.enableAutoSplit),
+          supervisors: mosque.supervisors ?? [],
+          groups: mosque.groups ?? [],
         };
         setSession(updatedSession);
         saveCachedSession(updatedSession);
@@ -882,6 +925,9 @@ export default function App() {
         mosqueName: null,
         enableMorningAdhkar: false,
         enablePrizeWheel: false,
+        enableAutoSplit: false,
+        supervisors: [],
+        groups: [],
       };
       setSession(updatedSession);
       saveCachedSession(updatedSession);
@@ -1043,6 +1089,189 @@ export default function App() {
       }
     },
     [showToast]
+  );
+
+  // =========================================================================
+  // Automatic Continuous Multi-Supervisor Split (Outbox-Backed)
+  // =========================================================================
+  const activeAutoSplit = useMemo(
+    () =>
+      computeAutoSplit(
+        data.students,
+        getMosqueSupervisors(activeMosque),
+        Boolean(activeMosque?.enableAutoSplit)
+      ),
+    [data.students, activeMosque]
+  );
+
+  const managingGroupsTarget = useMemo(() => {
+    if (!managingGroupsMosqueId) return null;
+    if (activeMosque?.id === managingGroupsMosqueId) {
+      return {
+        mosque: activeMosque,
+        students: data.students,
+      };
+    }
+    const matchedAgg = mosqueAggregates.find((a) => a.mosque.id === managingGroupsMosqueId);
+    if (matchedAgg) {
+      return {
+        mosque: matchedAgg.mosque,
+        students: matchedAgg.students,
+      };
+    }
+    return null;
+  }, [managingGroupsMosqueId, activeMosque, data.students, mosqueAggregates]);
+
+  const applyMosqueAutoSplitUpdate = useCallback(
+    (
+      targetMosqueId: string,
+      nextEnabled: boolean,
+      nextSupervisors: MosqueGroup[],
+      deletedSupervisorIds: string[],
+      mosqueDisplayName?: string
+    ) => {
+      const now = Date.now();
+      const effectiveSupervisors =
+        nextSupervisors.length >= 2
+          ? nextSupervisors
+          : getMosqueSupervisors({ supervisors: nextSupervisors });
+
+      // 1. Optimistically update mosque docs & cached session
+      setAllMosques((prev) =>
+        prev.map((m) =>
+          m.id === targetMosqueId
+            ? {
+                ...m,
+                enableAutoSplit: nextEnabled,
+                supervisors: effectiveSupervisors,
+              }
+            : m
+        )
+      );
+
+      if (activeMosqueRef.current?.id === targetMosqueId) {
+        setActiveMosque((prev) =>
+          prev
+            ? {
+                ...prev,
+                enableAutoSplit: nextEnabled,
+                supervisors: effectiveSupervisors,
+              }
+            : prev
+        );
+        setSession((prev) => {
+          if (!prev || prev.mosqueId !== targetMosqueId) return prev;
+          const updated: CachedSession = {
+            ...prev,
+            enableAutoSplit: nextEnabled,
+            supervisors: effectiveSupervisors,
+          };
+          saveCachedSession(updated);
+          return updated;
+        });
+
+        if (!nextEnabled || deletedSupervisorIds.includes(selectedTodayGroupId)) {
+          setSelectedTodayGroupId(GROUP_FILTER_ALL);
+          saveSelectedGroupForMosque(targetMosqueId, GROUP_FILTER_ALL);
+        }
+      }
+
+      // 2. Enqueue durable outbox op for mosque auto-split settings
+      enqueueAndSyncOp({
+        mosqueId: targetMosqueId,
+        type: 'update_mosque_auto_split',
+        entityKey: 'mosque_auto_split',
+        payload: {
+          enableAutoSplit: nextEnabled,
+          supervisors: effectiveSupervisors,
+        },
+      });
+
+      // 3. If any supervisor was removed, clear pinnedSupervisorId on affected students (students stay intact)
+      if (deletedSupervisorIds.length > 0) {
+        const deletedSet = new Set(deletedSupervisorIds);
+        const sourceStudents =
+          activeMosqueRef.current?.id === targetMosqueId
+            ? data.students
+            : mosqueDataMap[targetMosqueId]?.students ??
+              loadMosqueLocalCache(targetMosqueId).students;
+
+        const affectedStudents: Student[] = [];
+        const updatedStudents = sourceStudents.map((s) => {
+          if (s.pinnedSupervisorId && deletedSet.has(s.pinnedSupervisorId)) {
+            const { pinnedSupervisorId: _removed, ...rest } = s;
+            const cleaned: Student = {
+              ...rest,
+              updatedAt: now,
+              pendingSync: true,
+            };
+            affectedStudents.push(cleaned);
+            return cleaned;
+          }
+          return s;
+        });
+
+        if (affectedStudents.length > 0) {
+          if (activeMosqueRef.current?.id === targetMosqueId) {
+            setData((prev) => {
+              const next: AppDataState = { ...prev, students: updatedStudents };
+              saveMosqueLocalCache(targetMosqueId, next);
+              return next;
+            });
+          } else {
+            setMosqueDataMap((prev) => {
+              const current = prev[targetMosqueId] ?? loadMosqueLocalCache(targetMosqueId);
+              const next: AppDataState = { ...current, students: updatedStudents };
+              saveMosqueLocalCache(targetMosqueId, next);
+              return { ...prev, [targetMosqueId]: next };
+            });
+          }
+
+          enqueueAndSyncOpsBatch(
+            affectedStudents.map((student) => ({
+              mosqueId: targetMosqueId,
+              type: 'upsert_student' as const,
+              entityKey: `student:${student.id}`,
+              payload: { student },
+            }))
+          );
+        }
+      }
+
+      const nameSuffix = mosqueDisplayName ? ` لـ «${mosqueDisplayName}»` : '';
+      showToast(
+        nextEnabled
+          ? `تم تفعيل التقسيم التلقائي بين المشرفين${nameSuffix} (${effectiveSupervisors.length} مشرفين).`
+          : `تم إيقاف التقسيم التلقائي${nameSuffix} وإرجاع المسجد للوضع الافتراضي.`,
+        nextEnabled ? 'success' : 'info'
+      );
+    },
+    [selectedTodayGroupId, data.students, mosqueDataMap, showToast]
+  );
+
+  const handleSaveMosqueAutoSplit = useCallback(
+    (nextEnabled: boolean, nextSupervisors: MosqueGroup[], deletedSupervisorIds: string[]) => {
+      const targetMosqueId = managingGroupsMosqueId ?? activeMosqueRef.current?.id;
+      if (!targetMosqueId) return;
+      const targetName =
+        managingGroupsTarget?.mosque.name ?? activeMosqueRef.current?.name ?? undefined;
+      applyMosqueAutoSplitUpdate(
+        targetMosqueId,
+        nextEnabled,
+        nextSupervisors,
+        deletedSupervisorIds,
+        targetName
+      );
+    },
+    [managingGroupsMosqueId, managingGroupsTarget?.mosque.name, applyMosqueAutoSplitUpdate]
+  );
+
+  const handleToggleMosqueAutoSplit = useCallback(
+    (mosque: MosqueDoc, enabled: boolean) => {
+      const supervisors = getMosqueSupervisors(mosque);
+      applyMosqueAutoSplitUpdate(mosque.id, enabled, supervisors, [], mosque.name);
+    },
+    [applyMosqueAutoSplitUpdate]
   );
 
   const handleAddPrizeWinner = useCallback(
@@ -1218,43 +1447,60 @@ export default function App() {
     []
   );
 
-  const handleMarkAllPresent = useCallback(() => {
-    const mosqueId = activeMosqueRef.current?.id;
-    if (!mosqueId || data.students.length === 0) return;
-    const now = Date.now();
-    const studentIds = data.students.map((s) => s.id);
+  const handleMarkAllPresent = useCallback(
+    (targetStudentIds: number[], scopeKey: string = GROUP_FILTER_ALL) => {
+      const mosqueId = activeMosqueRef.current?.id;
+      if (!mosqueId || targetStudentIds.length === 0) return;
+      const now = Date.now();
+      const targetIdSet = new Set(targetStudentIds);
 
-    setData((prev) => {
-      const todayAdhkarSet = new Set(
-        prev.attendance
-          .filter((r) => r.dateKey === todayKey && r.morningAdhkar)
-          .map((r) => r.studentId)
+      setData((prev) => {
+        const todayAdhkarSet = new Set(
+          prev.attendance
+            .filter((r) => r.dateKey === todayKey && r.morningAdhkar)
+            .map((r) => r.studentId)
+        );
+        // Preserve ALL other dates AND other supervisors' students on todayKey!
+        const preserved = prev.attendance.filter(
+          (r) => !(r.dateKey === todayKey && targetIdSet.has(r.studentId))
+        );
+        const targetTodayRecords: AttendanceRecord[] = targetStudentIds.map((sid) => ({
+          studentId: sid,
+          dateKey: todayKey,
+          status: AttendanceStatus.PRESENT,
+          ...(todayAdhkarSet.has(sid) ? { morningAdhkar: true } : {}),
+          updatedAt: now,
+          pendingSync: true,
+        }));
+        const next: AppDataState = {
+          ...prev,
+          attendance: [...preserved, ...targetTodayRecords],
+        };
+        saveMosqueLocalCache(mosqueId, next);
+        return next;
+      });
+
+      enqueueAndSyncOp({
+        mosqueId,
+        type: 'mark_all_present',
+        entityKey: `mark_all:${todayKey}:${scopeKey}`,
+        payload: { dateKey: todayKey, studentIds: targetStudentIds },
+      });
+
+      const isGroupScope = scopeKey !== GROUP_FILTER_ALL;
+      const scopeLabel = getMosqueSupervisors(activeMosqueRef.current).find(
+        (g) => g.id === scopeKey
+      )?.name;
+
+      showToast(
+        isGroupScope && scopeLabel
+          ? `تم تسجيل حضور طلاب «${scopeLabel}» (${targetStudentIds.length}) لليوم.`
+          : `تم تسجيل حضور جميع الطلاب (${targetStudentIds.length}) لليوم.`,
+        'success'
       );
-      const remaining = prev.attendance.filter((r) => r.dateKey !== todayKey);
-      const todayRecords: AttendanceRecord[] = prev.students.map((s) => ({
-        studentId: s.id,
-        dateKey: todayKey,
-        status: AttendanceStatus.PRESENT,
-        ...(todayAdhkarSet.has(s.id) ? { morningAdhkar: true } : {}),
-        updatedAt: now,
-        pendingSync: true,
-      }));
-      const next: AppDataState = {
-        ...prev,
-        attendance: [...remaining, ...todayRecords],
-      };
-      saveMosqueLocalCache(mosqueId, next);
-      return next;
-    });
-
-    enqueueAndSyncOp({
-      mosqueId,
-      type: 'mark_all_present',
-      entityKey: `mark_all:${todayKey}`,
-      payload: { dateKey: todayKey, studentIds },
-    });
-    showToast(`تم تسجيل حضور جميع الطلاب (${data.students.length}) لليوم.`, 'success');
-  }, [data.students, todayKey, showToast]);
+    },
+    [todayKey, showToast]
+  );
 
   // =========================================================================
   // Student CRUD Actions (Collision-Free Unique ID + Permanent UUID + Outbox)
@@ -1270,18 +1516,22 @@ export default function App() {
   }, []);
 
   const handleSaveStudent = useCallback(
-    (payload: { name: string; phone: string; note: string }) => {
+    (payload: { name: string; phone: string; note: string; pinnedSupervisorId?: string }) => {
       const mosqueId = activeMosqueRef.current?.id;
       if (!mosqueId) return;
       const now = Date.now();
 
       if (editingStudent) {
+        const { pinnedSupervisorId: _prevPinned, ...restStudent } = editingStudent;
         const updatedStudent: Student = {
-          ...editingStudent,
+          ...restStudent,
           uuid: editingStudent.uuid ?? generateUUID(),
           name: payload.name,
           phone: payload.phone,
           note: payload.note,
+          ...(payload.pinnedSupervisorId
+            ? { pinnedSupervisorId: payload.pinnedSupervisorId }
+            : {}),
           updatedAt: now,
           pendingSync: true,
         };
@@ -1607,7 +1857,9 @@ export default function App() {
           selectedMonth,
           activeMosque?.name,
           scope,
-          Boolean(activeMosque?.enableMorningAdhkar)
+          Boolean(activeMosque?.enableMorningAdhkar),
+          Boolean(activeMosque?.enableAutoSplit),
+          getMosqueSupervisors(activeMosque)
         );
         showToast(`تم تصدير ملف الإكسل (${filename}) بنجاح.`, 'success');
       } catch {
@@ -1619,8 +1871,7 @@ export default function App() {
       data.attendance,
       selectedYear,
       selectedMonth,
-      activeMosque?.name,
-      activeMosque?.enableMorningAdhkar,
+      activeMosque,
       showToast,
     ]
   );
@@ -1911,6 +2162,8 @@ export default function App() {
             onOpenMosqueDevices={(m) => setViewingDevicesMosqueId(m.id)}
             onToggleMorningAdhkar={handleToggleMosqueMorningAdhkar}
             onTogglePrizeWheel={handleToggleMosquePrizeWheel}
+            onToggleAutoSplit={handleToggleMosqueAutoSplit}
+            onManageMosqueGroups={(m) => setManagingGroupsMosqueId(m.id)}
             onExportAllExcel={handleExportAllMosquesExcel}
             isExportingExcel={isExportingAllExcel}
           />
@@ -1940,6 +2193,16 @@ export default function App() {
           onClose={() => setViewingDevicesMosqueId(null)}
           onForceLogout={handleForceLogoutDevice}
           onDeleteDevice={handleDeleteDeviceRecord}
+        />
+
+        <ManageGroupsModal
+          isOpen={Boolean(managingGroupsTarget)}
+          mosqueName={managingGroupsTarget?.mosque.name}
+          enableAutoSplit={Boolean(managingGroupsTarget?.mosque.enableAutoSplit)}
+          supervisors={getMosqueSupervisors(managingGroupsTarget?.mosque)}
+          students={managingGroupsTarget?.students ?? []}
+          onClose={() => setManagingGroupsMosqueId(null)}
+          onSaveAutoSplit={handleSaveMosqueAutoSplit}
         />
 
         <ConfirmDialog
@@ -2031,6 +2294,9 @@ export default function App() {
           {activeTab === 'today' && (
             <TodayView
               students={data.students}
+              autoSplit={activeAutoSplit}
+              selectedGroupId={selectedTodayGroupId}
+              onSelectGroup={handleSelectTodayGroup}
               attendanceIndex={attendanceIndex}
               morningAdhkarIndex={morningAdhkarIndex}
               enableMorningAdhkar={Boolean(activeMosque?.enableMorningAdhkar)}
@@ -2049,6 +2315,7 @@ export default function App() {
           {activeTab === 'month' && (
             <MonthlyTableView
               students={data.students}
+              autoSplit={activeAutoSplit}
               attendanceIndex={attendanceIndex}
               year={selectedYear}
               monthIndex={selectedMonth}
@@ -2066,6 +2333,7 @@ export default function App() {
           {activeTab === 'heroes' && (
             <LeaderboardView
               students={data.students}
+              autoSplit={activeAutoSplit}
               attendanceIndex={attendanceIndex}
               todayReferenceDate={todayDate}
               onDeleteStudent={setDeletingStudent}
@@ -2075,6 +2343,7 @@ export default function App() {
           {activeTab === 'ambassadors' && (
             <AmbassadorsView
               ambassadors={data.ambassadors}
+              autoSplit={activeAutoSplit}
               onAddAmbassador={handleOpenAddAmbassador}
               onEditAmbassador={handleOpenEditAmbassador}
               onDeleteAmbassador={setDeletingAmbassador}
@@ -2088,6 +2357,7 @@ export default function App() {
             <PrizeWheelView
               mosqueName={activeMosque?.name ?? 'المسجد'}
               students={data.students}
+              autoSplit={activeAutoSplit}
               attendanceIndex={attendanceIndex}
               todayKey={todayKey}
               todayReferenceDate={todayDate}
@@ -2101,11 +2371,15 @@ export default function App() {
           {activeTab === 'students' && (
             <StudentsView
               students={data.students}
+              autoSplit={activeAutoSplit}
               attendanceIndex={attendanceIndex}
               todayReferenceDate={todayDate}
               onAddStudent={handleOpenAddStudent}
               onEditStudent={handleOpenEditStudent}
               onDeleteStudent={setDeletingStudent}
+              onManageGroups={() =>
+                activeMosque?.id && setManagingGroupsMosqueId(activeMosque.id)
+              }
             />
           )}
         </main>
@@ -2115,11 +2389,23 @@ export default function App() {
       <StudentModal
         isOpen={isStudentModalOpen}
         editingStudent={editingStudent}
+        enableAutoSplit={Boolean(activeMosque?.enableAutoSplit)}
+        supervisorInfoList={activeAutoSplit.supervisorInfoList}
         onClose={() => {
           setIsStudentModalOpen(false);
           setEditingStudent(null);
         }}
         onSave={handleSaveStudent}
+      />
+
+      <ManageGroupsModal
+        isOpen={Boolean(managingGroupsTarget)}
+        mosqueName={managingGroupsTarget?.mosque.name}
+        enableAutoSplit={Boolean(managingGroupsTarget?.mosque.enableAutoSplit)}
+        supervisors={getMosqueSupervisors(managingGroupsTarget?.mosque)}
+        students={managingGroupsTarget?.students ?? []}
+        onClose={() => setManagingGroupsMosqueId(null)}
+        onSaveAutoSplit={handleSaveMosqueAutoSplit}
       />
 
       <AmbassadorModal
@@ -2165,7 +2451,15 @@ export default function App() {
         monthLabel={monthLabel}
         studentCount={data.students.length}
         recordCount={data.attendance.length}
+        enableAutoSplit={Boolean(activeMosque?.enableAutoSplit)}
+        supervisors={getMosqueSupervisors(activeMosque)}
         onClose={() => setIsSettingsOpen(false)}
+        onToggleAutoSplit={(enabled) =>
+          activeMosque && handleToggleMosqueAutoSplit(activeMosque, enabled)
+        }
+        onManageGroups={() =>
+          activeMosque?.id && setManagingGroupsMosqueId(activeMosque.id)
+        }
         onCopyWhatsApp={handleCopyWhatsApp}
         onShareReport={handleShareReport}
         onExportExcel={handleExportExcel}

@@ -14,6 +14,7 @@ const DATA_STORAGE_KEY = 'rijal_al_fajr_data';
 const SEEDED_STORAGE_KEY = 'rijal_al_fajr_seeded';
 const CLEARED_INITIAL_KEY = 'rijal_al_fajr_cleared_initial_v1';
 const THEME_STORAGE_KEY = 'rijal_al_fajr_theme';
+const TODAY_GROUP_PREFIX = 'rijal_al_fajr_today_group_';
 
 export interface AppDataState {
   students: Student[];
@@ -42,6 +43,8 @@ export function buildBackupPayload(data: AppDataState): BackupPayload {
       name: s.name,
       phone: s.phone,
       note: s.note,
+      ...(s.groupId ? { groupId: s.groupId } : {}),
+      ...(s.pinnedSupervisorId ? { pinnedSupervisorId: s.pinnedSupervisorId } : {}),
       createdAt: s.createdAt,
       ...(typeof s.updatedAt === 'number' ? { updatedAt: s.updatedAt } : {}),
     })),
@@ -138,6 +141,27 @@ export function saveThemeMode(mode: ThemeMode): void {
   }
 }
 
+export function loadSelectedGroupForMosque(mosqueId: string): string {
+  if (!mosqueId) return 'all';
+  try {
+    const saved = localStorage.getItem(`${TODAY_GROUP_PREFIX}${mosqueId}`);
+    if (saved && saved.trim()) return saved.trim();
+  } catch {
+    // ignore
+  }
+  return 'all';
+}
+
+export function saveSelectedGroupForMosque(mosqueId: string, groupId: string): void {
+  if (!mosqueId) return;
+  try {
+    const clean = groupId.trim() || 'all';
+    localStorage.setItem(`${TODAY_GROUP_PREFIX}${mosqueId}`, clean);
+  } catch {
+    // ignore
+  }
+}
+
 export interface BackupParseResult {
   ok: boolean;
   data: AppDataState;
@@ -190,6 +214,12 @@ export function validateAndParseBackup(raw: unknown): BackupParseResult {
 
     studentIdSet.add(id);
     const uuid = typeof rec.uuid === 'string' && rec.uuid.trim() ? rec.uuid.trim() : undefined;
+    const groupId =
+      typeof rec.groupId === 'string' && rec.groupId.trim() ? rec.groupId.trim() : undefined;
+    const pinnedSupervisorId =
+      typeof rec.pinnedSupervisorId === 'string' && rec.pinnedSupervisorId.trim()
+        ? rec.pinnedSupervisorId.trim()
+        : undefined;
     const updatedAt =
       typeof rec.updatedAt === 'number' && Number.isFinite(rec.updatedAt)
         ? rec.updatedAt
@@ -200,6 +230,8 @@ export function validateAndParseBackup(raw: unknown): BackupParseResult {
       name,
       phone: typeof rec.phone === 'string' ? rec.phone.trim() : '',
       note: typeof rec.note === 'string' ? rec.note.trim() : '',
+      ...(groupId ? { groupId } : {}),
+      ...(pinnedSupervisorId ? { pinnedSupervisorId } : {}),
       createdAt:
         typeof rec.createdAt === 'number' && Number.isFinite(rec.createdAt)
           ? rec.createdAt

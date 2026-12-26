@@ -12,15 +12,18 @@ import {
   X,
 } from 'lucide-react';
 import { AttendanceStatus, AttendanceStatusValue, Student } from '../types';
+import { AutoSplitResult } from '../utils/autoSplit';
 import { formatArabicMonthYear, getMonthDays } from '../utils/dates';
 import {
   calculateStudentMonthStats,
   getNextCycledStatus,
   getStatusFromIndex,
 } from '../utils/stats';
+import { GROUP_FILTER_ALL, GroupFilterBar } from './GroupFilterBar';
 
 interface MonthlyTableViewProps {
   students: Student[];
+  autoSplit?: AutoSplitResult;
   attendanceIndex: Map<number, Map<string, 1 | 2 | 3>>;
   year: number;
   monthIndex: number;
@@ -36,6 +39,7 @@ interface MonthlyTableViewProps {
 
 export const MonthlyTableView: React.FC<MonthlyTableViewProps> = ({
   students,
+  autoSplit,
   attendanceIndex,
   year,
   monthIndex,
@@ -49,8 +53,17 @@ export const MonthlyTableView: React.FC<MonthlyTableViewProps> = ({
   onExportCsv,
 }) => {
   const [query, setQuery] = useState('');
+  const [selectedGroupId, setSelectedGroupId] = useState<string>(GROUP_FILTER_ALL);
   const [scrollRequest, setScrollRequest] = useState(0);
   const todayColRef = useRef<HTMLTableCellElement | null>(null);
+
+  const isSplitActive = Boolean(autoSplit?.isActive);
+
+  const effectiveGroupId = useMemo(() => {
+    if (!isSplitActive || !autoSplit) return GROUP_FILTER_ALL;
+    if (selectedGroupId === GROUP_FILTER_ALL) return GROUP_FILTER_ALL;
+    return autoSplit.supervisorById.has(selectedGroupId) ? selectedGroupId : GROUP_FILTER_ALL;
+  }, [isSplitActive, autoSplit, selectedGroupId]);
 
   const days = useMemo(
     () => getMonthDays(year, monthIndex, todayKey),
@@ -61,14 +74,20 @@ export const MonthlyTableView: React.FC<MonthlyTableViewProps> = ({
 
   const filteredStudents = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return students;
-    return students.filter(
-      (s) =>
+    return students.filter((s) => {
+      if (isSplitActive && autoSplit && effectiveGroupId !== GROUP_FILTER_ALL) {
+        if (autoSplit.studentToSupervisorId.get(s.id) !== effectiveGroupId) {
+          return false;
+        }
+      }
+      if (!q) return true;
+      return (
         s.name.toLowerCase().includes(q) ||
         s.phone.toLowerCase().includes(q) ||
         s.note.toLowerCase().includes(q)
-    );
-  }, [students, query]);
+      );
+    });
+  }, [students, query, isSplitActive, autoSplit, effectiveGroupId]);
 
   // Auto-scroll to today's column when mounted on current month or when "اليوم" button clicked
   useEffect(() => {
@@ -184,6 +203,20 @@ export const MonthlyTableView: React.FC<MonthlyTableViewProps> = ({
           </button>
         </div>
       </section>
+
+      {/* Optional Lightweight Supervisor Filter (only when auto-split is enabled) */}
+      {isSplitActive && autoSplit && (
+        <GroupFilterBar
+          groups={autoSplit.supervisors}
+          selectedGroupId={effectiveGroupId}
+          onSelectGroup={setSelectedGroupId}
+          counts={autoSplit.counts}
+          rangeLabelsById={autoSplit.rangeLabelsById}
+          showUnassigned={false}
+          label="المشرف:"
+          compact
+        />
+      )}
 
       {/* Search + Status Legend */}
       <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">

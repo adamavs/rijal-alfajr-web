@@ -4,8 +4,10 @@ import {
   AttendanceRecord,
   AttendanceStatus,
   MosqueAggregate,
+  MosqueGroup,
   Student,
 } from '../types';
+import { computeAutoSplit, getMosqueSupervisors } from './autoSplit';
 import {
   formatArabicFullDate,
   formatArabicMonthYear,
@@ -109,17 +111,23 @@ function populateMonthlyMatrixSheet(
   today: Date,
   titleText: string,
   exportDateLabel: string,
-  enableMorningAdhkar: boolean = false
+  enableMorningAdhkar: boolean = false,
+  enableAutoSplit: boolean = false,
+  supervisors: MosqueGroup[] = []
 ) {
   const todayKey = toDateKey(today);
   const monthNumber = monthIndex + 1;
   const days = getMonthDays(year, monthIndex, todayKey);
   const index = buildAttendanceIndex(attendance);
   const adhkarIndex = enableMorningAdhkar ? buildMorningAdhkarIndex(attendance) : null;
+  const autoSplit = computeAutoSplit(students, supervisors, enableAutoSplit);
+  const hasGroups = autoSplit.isActive;
+  const dayStartCol = hasGroups ? 6 : 5;
 
   const sheetHeaders = [
     '#',
     'اسم الطالب',
+    ...(hasGroups ? ['المشرف'] : []),
     'رقم الجوال',
     'ملاحظة',
     ...days.map((d) => `${d.day}/${monthNumber}\n${d.weekdayShort}`),
@@ -151,12 +159,18 @@ function populateMonthlyMatrixSheet(
 
   sheet.getColumn(1).width = 5;
   sheet.getColumn(2).width = 26;
-  sheet.getColumn(3).width = 14;
-  sheet.getColumn(4).width = 22;
-  for (let i = 0; i < days.length; i++) {
-    sheet.getColumn(5 + i).width = 7.5;
+  if (hasGroups) {
+    sheet.getColumn(3).width = 20;
+    sheet.getColumn(4).width = 14;
+    sheet.getColumn(5).width = 22;
+  } else {
+    sheet.getColumn(3).width = 14;
+    sheet.getColumn(4).width = 22;
   }
-  const summaryStartCol = 5 + days.length;
+  for (let i = 0; i < days.length; i++) {
+    sheet.getColumn(dayStartCol + i).width = 7.5;
+  }
+  const summaryStartCol = dayStartCol + days.length;
   sheet.getColumn(summaryStartCol).width = 11;
   sheet.getColumn(summaryStartCol + 1).width = 11;
   sheet.getColumn(summaryStartCol + 2).width = 11;
@@ -226,9 +240,14 @@ function populateMonthlyMatrixSheet(
   );
 
   preparedRows.forEach(({ student, stats, studentAdhkar, statusesForRow, dayLabels }, idx) => {
+    const supId = hasGroups ? autoSplit.studentToSupervisorId.get(student.id) : undefined;
+    const groupLabel = hasGroups
+      ? (supId && autoSplit.supervisorById.get(supId)?.name) || ''
+      : '';
     const rowValues: (string | number)[] = [
       idx + 1,
       student.name,
+      ...(hasGroups ? [groupLabel] : []),
       student.phone || '-',
       student.note || '-',
       ...dayLabels,
@@ -246,20 +265,21 @@ function populateMonthlyMatrixSheet(
     const row = sheet.addRow(rowValues);
     row.height = 24;
 
+    const noteCol = hasGroups ? 5 : 4;
     row.eachCell((cell, colNumber) => {
       cell.border = THIN_BORDER;
       cell.font = { name: 'Tajawal', size: 10, color: { argb: 'FF0D1B2E' } };
       cell.alignment = { horizontal: 'center', vertical: 'middle' };
 
-      if (colNumber === 2 || colNumber === 4) {
+      if (colNumber === 2 || colNumber === noteCol || (hasGroups && colNumber === 3)) {
         cell.alignment = { horizontal: 'right', vertical: 'middle' };
       }
       if (colNumber === 2) {
         cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FF0D1B2E' } };
       }
 
-      if (colNumber >= 5 && colNumber < summaryStartCol) {
-        const st = statusesForRow[colNumber - 5];
+      if (colNumber >= dayStartCol && colNumber < summaryStartCol) {
+        const st = statusesForRow[colNumber - dayStartCol];
         if (st === AttendanceStatus.PRESENT) {
           cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDCFCE7' } };
           cell.font = { name: 'Cairo', size: 9, bold: true, color: { argb: 'FF15803D' } };
@@ -304,6 +324,7 @@ function populateMonthlyMatrixSheet(
   const totalsRow = sheet.addRow([
     '',
     'الإجمالي',
+    ...(hasGroups ? [''] : []),
     '',
     '',
     ...dailyPresentTotals,
@@ -385,7 +406,9 @@ export async function exportMonthlyExcel(
   monthIndex: number,
   mosqueName?: string | null,
   scope: ExcelExportScope = 'all',
-  enableMorningAdhkar: boolean = false
+  enableMorningAdhkar: boolean = false,
+  enableAutoSplit: boolean = false,
+  supervisors: MosqueGroup[] = []
 ): Promise<string> {
   const today = getTodayDate();
   const todayKey = toDateKey(today);
@@ -394,6 +417,9 @@ export async function exportMonthlyExcel(
   const exportDateLabel = formatArabicFullDate(today);
   const index = buildAttendanceIndex(attendance);
   const adhkarIndex = enableMorningAdhkar ? buildMorningAdhkarIndex(attendance) : null;
+  const autoSplit = computeAutoSplit(students, supervisors, enableAutoSplit);
+  const hasGroups = autoSplit.isActive;
+  const dayStartCol = hasGroups ? 6 : 5;
 
   const mosqueLabel = mosqueName?.trim() || 'رجال الفجر';
 
@@ -441,6 +467,7 @@ export async function exportMonthlyExcel(
   const sheetHeaders = [
     'م',
     'اسم الطالب',
+    ...(hasGroups ? ['المشرف'] : []),
     'الفئة / الملاحظة',
     'الجوال',
     ...dayHeaders,
@@ -465,6 +492,7 @@ export async function exportMonthlyExcel(
 
   // Track max lengths for clean auto-fit column widths
   let maxNameLen = 'اسم الطالب'.length;
+  let maxGroupLen = 'المشرف'.length;
   let maxNoteLen = 'الفئة / الملاحظة'.length;
   let maxPhoneLen = 'الجوال'.length;
 
@@ -476,10 +504,15 @@ export async function exportMonthlyExcel(
   let grandAdhkar = 0;
 
   const isSingleDayExport = dateKeys.length === 1;
-  const summaryStartCol = 5 + dateKeys.length;
+  const summaryStartCol = dayStartCol + dateKeys.length;
 
   const preparedRows = students.map((student) => {
+    const supId = hasGroups ? autoSplit.studentToSupervisorId.get(student.id) : undefined;
+    const groupLabel = hasGroups
+      ? (supId && autoSplit.supervisorById.get(supId)?.name) || ''
+      : '';
     if (student.name.length > maxNameLen) maxNameLen = student.name.length;
+    if (hasGroups && groupLabel.length > maxGroupLen) maxGroupLen = groupLabel.length;
     if (student.note.length > maxNoteLen) maxNoteLen = student.note.length;
     if (student.phone.length > maxPhoneLen) maxPhoneLen = student.phone.length;
 
@@ -556,9 +589,14 @@ export async function exportMonthlyExcel(
       },
       idx
     ) => {
+      const supId = hasGroups ? autoSplit.studentToSupervisorId.get(student.id) : undefined;
+      const groupLabel = hasGroups
+        ? (supId && autoSplit.supervisorById.get(supId)?.name) || ''
+        : '';
       const rowValues: (string | number)[] = [
         idx + 1,
         student.name,
+        ...(hasGroups ? [groupLabel] : []),
         student.note || '',
         student.phone || '',
         ...daySymbols,
@@ -579,15 +617,15 @@ export async function exportMonthlyExcel(
         cell.font = { name: 'Tajawal', size: 10, color: { argb: 'FF0D1B2E' } };
         cell.alignment = { horizontal: 'center', vertical: 'middle' };
 
-        if (colNumber === 2 || colNumber === 3) {
+        if (colNumber === 2 || colNumber === 3 || (hasGroups && colNumber === 4)) {
           cell.alignment = { horizontal: 'right', vertical: 'middle' };
         }
         if (colNumber === 2) {
           cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FF0D1B2E' } };
         }
 
-        if (colNumber >= 5 && colNumber < summaryStartCol) {
-          const st = statusesForRow[colNumber - 5];
+        if (colNumber >= dayStartCol && colNumber < summaryStartCol) {
+          const st = statusesForRow[colNumber - dayStartCol];
           if (st === AttendanceStatus.PRESENT) {
             cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDCFCE7' } };
             cell.font = { name: 'Cairo', size: 10, bold: true, color: { argb: 'FF15803D' } };
@@ -632,6 +670,7 @@ export async function exportMonthlyExcel(
   const totalsRow = sheet.addRow([
     '',
     'الإجمالي',
+    ...(hasGroups ? [''] : []),
     '',
     '',
     ...dailyPresentTotals,
@@ -655,12 +694,18 @@ export async function exportMonthlyExcel(
   // Auto-fit column widths so Arabic names & date headers never truncate
   sheet.getColumn(1).width = Math.max(5, String(students.length).length + 3);
   sheet.getColumn(2).width = Math.max(20, Math.min(44, Math.ceil(maxNameLen * 1.15) + 4));
-  sheet.getColumn(3).width = Math.max(16, Math.min(34, Math.ceil(maxNoteLen * 1.1) + 4));
-  sheet.getColumn(4).width = Math.max(13, Math.min(20, maxPhoneLen + 3));
+  if (hasGroups) {
+    sheet.getColumn(3).width = Math.max(16, Math.min(30, Math.ceil(maxGroupLen * 1.15) + 4));
+    sheet.getColumn(4).width = Math.max(16, Math.min(34, Math.ceil(maxNoteLen * 1.1) + 4));
+    sheet.getColumn(5).width = Math.max(13, Math.min(20, maxPhoneLen + 3));
+  } else {
+    sheet.getColumn(3).width = Math.max(16, Math.min(34, Math.ceil(maxNoteLen * 1.1) + 4));
+    sheet.getColumn(4).width = Math.max(13, Math.min(20, maxPhoneLen + 3));
+  }
 
   const dayColWidth = spansMultipleYears ? 12 : 8.5;
   for (let i = 0; i < dateKeys.length; i++) {
-    sheet.getColumn(5 + i).width = dayColWidth;
+    sheet.getColumn(dayStartCol + i).width = dayColWidth;
   }
 
   sheet.getColumn(summaryStartCol).width = 12.5;
@@ -1083,7 +1128,9 @@ export async function exportAllMosquesExcel(
       today,
       `تقرير حضور وغياب صلاة الفجر — ${agg.mosque.name} (${monthLabel})`,
       exportDateLabel,
-      Boolean(agg.mosque.enableMorningAdhkar)
+      Boolean(agg.mosque.enableMorningAdhkar),
+      Boolean(agg.mosque.enableAutoSplit),
+      getMosqueSupervisors(agg.mosque)
     );
   });
 

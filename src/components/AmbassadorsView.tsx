@@ -12,7 +12,13 @@ import {
   UserPlus,
 } from 'lucide-react';
 import { Ambassador } from '../types';
+import { AutoSplitResult } from '../utils/autoSplit';
 import { normalizeDigits, normalizeText } from '../utils/excelImport';
+import {
+  GROUP_FILTER_ALL,
+  GROUP_FILTER_UNASSIGNED,
+  GroupFilterBar,
+} from './GroupFilterBar';
 
 export interface RankedAmbassadorItem {
   ambassador: Ambassador;
@@ -22,6 +28,7 @@ export interface RankedAmbassadorItem {
 
 interface AmbassadorsViewProps {
   ambassadors: Ambassador[];
+  autoSplit?: AutoSplitResult;
   onAddAmbassador: () => void;
   onEditAmbassador: (ambassador: Ambassador) => void;
   onDeleteAmbassador: (ambassador: Ambassador) => void;
@@ -56,6 +63,7 @@ const TOP_THREE_STYLES = [
 
 export const AmbassadorsView: React.FC<AmbassadorsViewProps> = ({
   ambassadors,
+  autoSplit,
   onAddAmbassador,
   onEditAmbassador,
   onDeleteAmbassador,
@@ -64,13 +72,56 @@ export const AmbassadorsView: React.FC<AmbassadorsViewProps> = ({
   onExportExcel,
 }) => {
   const [query, setQuery] = useState('');
+  const [selectedGroupId, setSelectedGroupId] = useState<string>(GROUP_FILTER_ALL);
   const [editingCountId, setEditingCountId] = useState<number | null>(null);
   const [draftCountText, setDraftCountText] = useState('');
+
+  const isSplitActive = Boolean(autoSplit?.isActive);
+
+  const effectiveGroupId = useMemo(() => {
+    if (!isSplitActive || !autoSplit) return GROUP_FILTER_ALL;
+    if (selectedGroupId === GROUP_FILTER_ALL || selectedGroupId === GROUP_FILTER_UNASSIGNED) {
+      return selectedGroupId;
+    }
+    return autoSplit.supervisorById.has(selectedGroupId) ? selectedGroupId : GROUP_FILTER_ALL;
+  }, [isSplitActive, autoSplit, selectedGroupId]);
+
+  const groupCounts = useMemo(() => {
+    const byGroup: Record<string, number> = {};
+    let unassigned = 0;
+    if (autoSplit) {
+      for (const sup of autoSplit.supervisors) byGroup[sup.id] = 0;
+      for (const amb of ambassadors) {
+        const gid =
+          typeof amb.studentId === 'number'
+            ? autoSplit.studentToSupervisorId.get(amb.studentId)
+            : undefined;
+        if (gid && autoSplit.supervisorById.has(gid)) {
+          byGroup[gid] = (byGroup[gid] ?? 0) + 1;
+        } else {
+          unassigned++;
+        }
+      }
+    }
+    return { all: ambassadors.length, unassigned, byGroup };
+  }, [ambassadors, autoSplit]);
+
+  const scopedAmbassadors = useMemo(() => {
+    if (!isSplitActive || !autoSplit || effectiveGroupId === GROUP_FILTER_ALL) return ambassadors;
+    return ambassadors.filter((amb) => {
+      const gid =
+        typeof amb.studentId === 'number'
+          ? autoSplit.studentToSupervisorId.get(amb.studentId)
+          : undefined;
+      if (effectiveGroupId === GROUP_FILTER_UNASSIGNED) return !gid;
+      return gid === effectiveGroupId;
+    });
+  }, [ambassadors, isSplitActive, autoSplit, effectiveGroupId]);
 
   const { ranked, grandTotalInvitees } = useMemo(() => {
     let grandTotal = 0;
 
-    const sorted = [...ambassadors]
+    const sorted = [...scopedAmbassadors]
       .map((ambassador) => {
         const safeCount =
           typeof ambassador.count === 'number' && Number.isFinite(ambassador.count)
@@ -95,7 +146,7 @@ export const AmbassadorsView: React.FC<AmbassadorsViewProps> = ({
       ranked: sorted,
       grandTotalInvitees: grandTotal,
     };
-  }, [ambassadors]);
+  }, [scopedAmbassadors]);
 
   const filtered = useMemo(() => {
     const q = normalizeText(query);
@@ -214,6 +265,19 @@ export const AmbassadorsView: React.FC<AmbassadorsViewProps> = ({
           </div>
         </div>
       </section>
+
+      {/* Optional Lightweight Supervisor Filter (only when auto-split is enabled) */}
+      {isSplitActive && autoSplit && ambassadors.length > 0 && (
+        <GroupFilterBar
+          groups={autoSplit.supervisors}
+          selectedGroupId={effectiveGroupId}
+          onSelectGroup={setSelectedGroupId}
+          counts={groupCounts}
+          rangeLabelsById={autoSplit.rangeLabelsById}
+          label="المشرف:"
+          compact
+        />
+      )}
 
       {/* Search Bar */}
       {ambassadors.length > 0 && (

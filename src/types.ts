@@ -8,12 +8,19 @@ export const AttendanceStatus = {
 export type AttendanceStatusValue = 0 | 1 | 2 | 3;
 export type RecordedStatusValue = 1 | 2 | 3;
 
+export interface MosqueGroup {
+  id: string;
+  name: string;
+}
+
 export interface Student {
   id: number;
   uuid?: string;
   name: string;
   phone: string;
   note: string;
+  groupId?: string;
+  pinnedSupervisorId?: string;
   createdAt: number;
   updatedAt?: number;
   pendingSync?: boolean;
@@ -61,7 +68,9 @@ export type SyncOpType =
   | 'delete_ambassador'
   | 'add_prize_winner'
   | 'delete_prize_winner'
-  | 'clear_prize_winners';
+  | 'clear_prize_winners'
+  | 'update_mosque_groups'
+  | 'update_mosque_auto_split';
 
 export interface SyncOutboxItem {
   opId: string;
@@ -122,6 +131,9 @@ export interface MosqueDoc {
   supervisorPassword?: string;
   enableMorningAdhkar?: boolean;
   enablePrizeWheel?: boolean;
+  enableAutoSplit?: boolean;
+  supervisors?: MosqueGroup[];
+  groups?: MosqueGroup[];
   createdAt: number;
   lastSyncAt: number;
 }
@@ -154,4 +166,7 @@ export interface CachedSession {
   mosqueName: string | null;
   enableMorningAdhkar?: boolean;
   enablePrizeWheel?: boolean;
+  enableAutoSplit?: boolean;
+  supervisors?: MosqueGroup[];
+  groups?: MosqueGroup[];
 }
